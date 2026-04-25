@@ -1,0 +1,669 @@
+---
+title: "KontrolaRozdeleniaFinalna"
+author: "Ali Ali Taha"
+date: "2026-03-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Knižnica
+```{r}
+library(CharFunToolR)
+```
+
+## Primárne parametre
+```{r}
+n <- 810
+m <- c(20, 7, 18)
+```
+
+## Stupne voľnosti
+```{r}
+df <- (sum(m)*(sum(m)+1))/2 - (length(m)*(length(m)+3))/2
+
+cat("Chi-squared df pre (-n)log(Lambda*):", df, "\n")
+```
+
+## Parametre biet
+```{r}
+betaParametre1 <- function(n, m) {
+  k <- length(m)
+  r <- m-1
+  
+  result <- data.frame()
+  
+  for (i in seq_along(m)) {
+    for (j in 1:r[i]) {
+      
+      alpha <- (n-k-m[i]+j)/2
+      beta  <- (r[i]-j)/2 + (j-1)/r[i]
+      
+      result <- rbind(result, data.frame(
+        i = i,
+        j = j,
+        mi = m[i],
+        alpha = alpha,
+        beta = beta
+      ))
+    }
+  }
+  
+  return(result)
+}
+
+betaParametre2 <- function(n, m) {
+  k <- length(m)
+  r <- m - 1
+  
+  result <- data.frame()
+  
+  for (i in 1:(k-1)) {
+    
+    qi <- sum(r[(i+1):k])
+    
+    for (j in 1:r[i]) {
+      
+      alpha <- (n-k-qi-j)/2
+      beta  <- qi/2
+      
+      result <- rbind(result, data.frame(
+        i = i,
+        j = j,
+        qi = qi,
+        alpha = alpha,
+        beta = beta
+      ))
+    }
+  }
+  
+  return(result)
+}
+
+betaParametre3 <- function(n, m) {
+  k <- length(m)
+  r <- m - 1
+  
+  data.frame(
+    i = seq_along(m),
+    mi = m,
+    ri = r,
+    alpha = r*(n-1-k)/2,
+    beta  = r*k/2
+  )
+}
+
+parametre1 <- betaParametre1(n, m)
+parametre2 <- betaParametre2(n, m)
+parametre3 <- betaParametre3(n, m)
+print(parametre1)
+print(parametre2)
+print(parametre3)
+```
+
+## Empirická CF zo vzorky
+```{r}
+ECFZoVzorky <- function(t, x) {
+  sapply(t, function(tt) mean(exp(1i * tt * x)))
+}
+```
+
+## CF
+```{r}
+charFunkcia <- function(t, n, m, coef0 = -n) {
+  parametre1   <- betaParametre1(n, m)
+  parametre2 <- betaParametre2(n, m)
+  parametre3 <- betaParametre3(n, m)
+  
+  cf <- rep(1 + 0i, length(t))
+  
+  for (i in seq_len(nrow(parametre1))) {
+    cf <- cf * cf_LogRV_Beta(
+      t     = t,
+      alpha = parametre1$alpha[i],
+      beta  = parametre1$beta[i],
+      coef  = coef0
+    )
+  }
+  
+  for (i in seq_len(nrow(parametre2))) {
+    cf <- cf * cf_LogRV_Beta(
+      t     = t,
+      alpha = parametre2$alpha[i],
+      beta  = parametre2$beta[i],
+      coef  = coef0
+    )
+  }
+  
+  for (i in seq_len(nrow(parametre3))) {
+    cf <- cf * cf_LogRV_Beta(
+      t     = t,
+      alpha = parametre3$alpha[i],
+      beta  = parametre3$beta[i],
+      coef  = coef0 * parametre3$ri[i]
+    )
+  }
+  
+  cf
+}
+
+t <- seq(0, 0.2, length.out = 2001)
+teoretickaCF <- charFunkcia(t, n, m)
+```
+
+## Inverzia
+```{r}
+inv <- cf2DistGP(cf = function(t) {charFunkcia(t,n,m)})
+```
+
+## Transformácia (-n) log(Lambda*) na Lambda*
+```{r}
+hustotaLambdaStarZnlog <- function(u, xNlog, fNlog, n) {
+  xout <- (-n) * log(u)
+  f <- approx(x = xNlog, y = fNlog, xout = xout, rule = 2)$y
+  (n / u) * f
+}
+
+cdfLambdaStarZnlog <- function(u, xNlog, FNlog, n) {
+  xout <- (-n) * log(u)
+  Fval <- approx(x = xNlog, y = FNlog, xout = xout, rule = 2)$y
+  Fval[is.na(Fval) & xout < min(xNlog)] <- 0
+  Fval[is.na(Fval) & xout > max(xNlog)] <- 1
+  1 - Fval
+}
+```
+
+## PDF a CDF pre Lambda*
+```{r}
+xNlog <- inv$x
+fNlog <-inv$pdf
+FNlog <- inv$cdf
+
+uMin <- exp(-max(xNlog) / n)
+uMax <- exp(-min(xNlog) / n)
+u <- seq(uMin, min(uMax, 0.999999), length.out = 2000)
+
+fLambdaStar <- hustotaLambdaStarZnlog(u, xNlog, fNlog, n)
+FLambdaStar <- cdfLambdaStarZnlog(u, xNlog, FNlog, n)
+```
+
+## Simulácia
+```{r}
+lambdaStarSim <- function(N, n, m) {
+  param1 <- betaParametre1(n, m)
+  param2 <- betaParametre2(n, m)
+  param3 <- betaParametre3(n, m)
+  
+  Lambda <- rep(1, N)
+  
+  for (i in seq_len(nrow(param1))) {
+    Lambda <- Lambda * rbeta(N,
+                            param1$alpha[i],
+                            param1$beta[i])
+  }
+  
+  for (i in seq_len(nrow(param2))) {
+    Lambda <- Lambda * rbeta(N,
+                            param2$alpha[i],
+                            param2$beta[i])
+  }
+  
+  for (i in seq_len(nrow(param3))) {
+    Bi <- rbeta(N,
+                param3$alpha[i],
+                param3$beta[i])
+    
+    Lambda <- Lambda * (Bi ^ param3$ri[i])
+  }
+  
+  return(Lambda)
+}
+
+lambdaStar <- lambdaStarSim(10000, n, m)
+lambda <- (-n)*log(lambdaStar)
+
+empirickaCF <- ECFZoVzorky(t, lambda)
+
+max(abs(teoretickaCF - empirickaCF))
+```
+
+## Grafy
+### Graf CF pre lambda
+```{r}
+plot(t, Re(teoretickaCF), type = "l", lwd = 2,
+     main = expression(paste("Re(CF): teoretická vs empirická pre ",lambda)),
+     xlab = "t", ylab = "")
+lines(t, Re(empirickaCF), lty = 2, lwd = 2, col = "red")
+legend("topright",
+       legend = c("Teoretická", "Empirická"),
+       col = c("black", "red"),
+       lty = c(1, 2),
+       lwd = 2,
+       bty = "n")
+
+plot(t, Im(teoretickaCF), type = "l", lwd = 2,
+     main = expression(paste("Im(CF): teoretická vs empirická pre ",lambda)),
+     xlab = "t", ylab = "")
+lines(t, Im(empirickaCF), lty = 2, lwd = 2, col = "red")
+legend("topright",
+       legend = c("Teoretická", "Empirická"),
+       col = c("black", "red"),
+       lty = c(1, 2),
+       lwd = 2,
+       bty = "n")
+```
+
+### Hustota pre lambda
+```{r}
+hist(lambda, probability = TRUE, breaks = 50,
+     main = expression(paste("Hustota pre ", lambda)),
+     xlab = expression(lambda),
+     border = "white",
+     col = "grey85")
+
+lines(xNlog, fNlog, lwd = 2, col = "red")
+
+xChi <- seq(min(lambda), max(lambda), length.out = 2000)
+lines(xChi, dchisq(xChi, df = df), lwd = 2, col = "green", lty = 2)
+
+legend("topright",
+       legend = c("Simulácia", "Hustota z CF", paste0("Chi-sq(", df, ")")),
+       col = c("grey", "red", "green"),
+       lwd = c(6, 2, 2),
+       lty = c(1, 1, 2),
+       bty = "n")
+```
+
+### Distribučná funkcia pre lambda
+```{r}
+plot(ecdf(lambda),
+     main = expression(paste("Empirická a teoretická CDF pre ", lambda)),
+     xlab = expression(lambda),
+     ylab = "CDF",
+     do.points = FALSE,
+     verticals = TRUE,
+     lwd = 2)
+
+lines(xNlog, FNlog, lwd = 2, col = "red", lty = 2)
+
+legend("bottomright",
+       legend = c("Empirická CDF", "Teoretická CDF z CF"),
+       col = c("black", "red"),
+       lwd = c(2, 2),
+       lty = c(1, 2),
+       bty = "n")
+```
+
+### Hustota pre Lambda*
+```{r}
+fLambdaChi <- function(u, n, df) {
+  (n/u) * dchisq(-n*log(u), df=df)
+}
+
+hist(lambdaStar, probability = TRUE, breaks = 100,
+     main = expression(paste("Hustota pre ", Lambda["*"])),
+     xlab = expression(Lambda["*"]),
+     border = "white",
+     col = "grey85",
+     ylim = c(0, max(fLambdaStar, na.rm = TRUE) * 1.15))
+
+lines(u, fLambdaStar, lwd = 2, col = "red")
+
+lines(u, fLambdaChi(u, n, df), col = "green", lwd = 2, lty = 2)
+
+legend("topright",
+       legend = c("Simulácia", "Hustota z CF", paste0("Chi-sq(", df, ")")),
+       col = c("grey", "red", "green"),
+       lwd = c(6, 2, 2),
+       lty = c(1, 1, 2),
+       bty = "n")
+```
+
+### Distribučná funkcia pre Lambda*
+```{r}
+plot(ecdf(lambdaStar),
+     main = expression(paste("Empirická a teoretická CDF pre ", Lambda["*"])),
+     xlab = expression(Lambda["*"]),
+     ylab = "CDF",
+     do.points = FALSE,
+     verticals = TRUE,
+     lwd = 2)
+
+lines(u, FLambdaStar, lwd = 2, col = "red", lty = 2)
+
+legend("bottomright",
+       legend = c("Empirická CDF", "Teoretická CDF z CF"),
+       col = c("black", "red"),
+       lwd = c(2, 2),
+       lty = c(1, 2),
+       bty = "n")
+```
+
+## Kontrola
+```{r}
+## Porovnanie Lambda*:
+## (1) simulácia ako súčin Beta faktorov
+## (2) výpočet z definície cez S* ~ W_m(n-1, I_m)
+
+## P_m
+Pm <- function(m) {
+  k <- length(m)
+  M <- matrix(0, nrow = sum(m), ncol = k)
+  start <- 1
+  for (i in seq_along(m)) {
+    idx <- start:(start + m[i] - 1)
+    M[idx, i] <- 1 / sqrt(m[i])
+    start <- start + m[i]
+  }
+  M
+}
+
+## Qvln_i = E_i Q_i E_i', kde Q_i = I - (1/m_i) 11'
+Qvln <- function(m) {
+  mTot <- sum(m)
+  out <- vector("list", length(m))
+  start <- 1
+  for (i in seq_along(m)) {
+    mi <- m[i]
+    idx <- start:(start + mi - 1)
+    Qi <- diag(mi) - matrix(1 / mi, mi, mi)
+    Qti <- matrix(0, mTot, mTot)
+    Qti[idx, idx] <- Qi
+    out[[i]] <- Qti
+    start <- start + mi
+  }
+  out
+}
+
+## Jedna realizácia S* ~ W_m(n-1, I_m)
+rWishart_I <- function(n, mTot) {
+  Z <- matrix(rnorm(mTot * (n - 1)), nrow = mTot, ncol = n - 1)
+  Z %*% t(Z)
+}
+
+## Lambda* z definície
+lambdaStarDef <- function(Sstar, m) {
+  Pm <- Pm(m)
+  Qt <- Qvln(m)
+
+  num <- det(Sstar)
+  den1 <- det(t(Pm) %*% Sstar %*% Pm)
+
+  den2 <- 1
+  for (i in seq_along(m)) {
+    ri <- m[i] - 1
+    tr_i <- sum(diag(Qt[[i]] %*% Sstar))
+    den2 <- den2 * (tr_i / ri)^ri
+  }
+
+  as.numeric(num / (den1 * den2))
+}
+
+## Simulácia Lambda* ako súčin Beta faktorov
+lambdaStarBeta <- function(N, n, m) {
+  param1 <- betaParametre1(n, m)
+  param2 <- betaParametre2(n, m)
+  param3 <- betaParametre3(n, m)
+
+  Lambda <- rep(1, N)
+
+  for (r in seq_len(nrow(param1))) {
+    Lambda <- Lambda * rbeta(N, param1$alpha[r], param1$beta[r])
+  }
+
+  for (r in seq_len(nrow(param2))) {
+    Lambda <- Lambda * rbeta(N, param2$alpha[r], param2$beta[r])
+  }
+
+  for (r in seq_len(nrow(param3))) {
+    Bi <- rbeta(N, param3$alpha[r], param3$beta[r])
+    Lambda <- Lambda * (Bi ^ param3$ri[r])
+  }
+
+  Lambda
+}
+
+## Simulácia Lambda* priamo z definície cez S*
+lambdaStarDefWishart <- function(N, n, m) {
+  mTot <- sum(m)
+  out <- numeric(N)
+  for (s in seq_len(N)) {
+    Sstar <- rWishart_I(n, mTot)
+    out[s] <- lambdaStarDef(Sstar, m)
+  }
+  out
+}
+
+## ----------------------------
+## Simulácia
+## ----------------------------
+
+N <- 5000
+
+LambdaStar_beta   <- lambdaStarBeta(N, n, m)
+LambdaStar_def <- lambdaStarDefWishart(N, n, m)
+
+## Transformácie
+lambda_beta   <- (-n) * log(LambdaStar_beta)
+lambda_direct <- (-n) * log(LambdaStar_def)
+
+## ----------------------------
+## Základné numerické porovnanie
+## ----------------------------
+
+cat("Rozsah Lambda* (Beta produkt):\n")
+print(range(LambdaStar_beta))
+
+cat("\nRozsah Lambda* (priama definícia):\n")
+print(range(LambdaStar_def))
+
+cat("\nPriemery Lambda*:\n")
+print(c(beta = mean(LambdaStar_beta),
+        direct = mean(LambdaStar_def)))
+
+cat("\nRozptyly Lambda*:\n")
+print(c(beta = var(LambdaStar_beta),
+        direct = var(LambdaStar_def)))
+
+cat("\nPriemery (-n)log(Lambda*):\n")
+print(c(beta = mean(lambda_beta),
+        direct = mean(lambda_direct)))
+
+cat("\nRozptyly (-n)log(Lambda*):\n")
+print(c(beta = var(lambda_beta),
+        direct = var(lambda_direct)))
+
+cat("\nKS test pre porovnanie oboch simulovaných rozdelení Lambda*:\n")
+print(ks.test(LambdaStar_beta, LambdaStar_def))
+
+cat("\nKS test pre porovnanie oboch simulovaných rozdelení (-n)log(Lambda*):\n")
+print(ks.test(lambda_beta, lambda_direct))
+
+## ----------------------------
+## Grafické porovnanie
+## ----------------------------
+
+## Histogramy Lambda*
+hist(LambdaStar_beta, probability = TRUE, breaks = 60,
+     main = expression(paste("Lambda"["*"], ": súčin biet")),
+     xlab = expression(Lambda["*"]),
+     col = "grey85", border = "white")
+lines(density(LambdaStar_beta), lwd = 2, col = "red")
+
+hist(LambdaStar_def, probability = TRUE, breaks = 60,
+     main = expression(paste("Lambda"["*"], ": priama definícia cez ", S["*"])),
+     xlab = expression(Lambda["*"]),
+     col = "grey85", border = "white")
+lines(density(LambdaStar_def), lwd = 2, col = "blue")
+
+## Prekrytie hustôt Lambda*
+plot(density(LambdaStar_beta), lwd = 2, col = "red",
+     main = expression(paste("Porovnanie hustôt pre ", Lambda["*"])),
+     xlab = expression(Lambda["*"]))
+lines(density(LambdaStar_def), lwd = 2, col = "blue", lty = 2)
+legend("topright",
+       legend = c("Súčin biet", "Priama definícia"),
+       col = c("red", "blue"),
+       lty = c(1, 2), lwd = 2, bty = "n")
+
+## ECDF Lambda*
+plot(ecdf(LambdaStar_beta),
+     main = expression(paste("ECDF pre ", Lambda["*"])),
+     xlab = expression(Lambda["*"]),
+     ylab = "CDF",
+     do.points = FALSE, verticals = TRUE, lwd = 2)
+lines(ecdf(LambdaStar_def), col = "blue", lwd = 2, lty = 2)
+legend("bottomright",
+       legend = c("Súčin biet", "Priama definícia"),
+       col = c("black", "blue"),
+       lty = c(1, 2), lwd = 2, bty = "n")
+```
+
+## Simulácia dát pod H0 (Ω_UBS) a výpočet Lambda*(S*)
+```{r}
+## Omega_UBS = P_m A P_m' + Bdiag(lambda_1 Q_1,...,lambda_k Q_k)
+## Pre simuláciu pod H0 stačí zvoliť ľubovoľnú symetrickú p.d. maticu A
+OmegaUBS <- function(m, lambda = NULL, A = NULL) {
+  k <- length(m)
+  mTot <- sum(m)
+
+  if (is.null(lambda)) {
+    lambda <- runif(k, 0.5, 2)
+  }
+
+  if (is.null(A)) {
+    M <- matrix(rnorm(k * k), k, k)
+    A <- crossprod(M) / k + diag(k)
+  }
+
+  Pm <- Pm(m)
+  Qt <- Qvln(m)
+
+  Omega <- Pm %*% A %*% t(Pm)
+  for (i in seq_len(k)) {
+    Omega <- Omega + lambda[i] * Qt[[i]]
+  }
+
+  Omega
+}
+
+## Omega^{-1/2}
+OmegaInvSqrt <- function(Omega) {
+  ee <- eigen(Omega, symmetric = TRUE)
+  ee$vectors %*% diag(1 / sqrt(ee$values)) %*% t(ee$vectors)
+}
+
+## Jedna realizácia X ~ N_{m,n}(0, Omega, I_n)
+simulacia_X_H0 <- function(n, m, lambda = NULL, A = NULL) {
+  mTot <- sum(m)
+  Omega <- OmegaUBS(m, lambda = lambda, A = A)
+  L <- chol(Omega)
+  Z <- matrix(rnorm(mTot * n), nrow = mTot, ncol = n)
+  X <- t(L) %*% Z
+  list(X = X, Omega = Omega)
+}
+
+## Lambda* z definície, ak vstupom je už S*
+lambdaStarDef <- function(Sstar, m) {
+  Pm <- Pm(m)
+  Qt <- Qvln(m)
+
+  num <- det(Sstar)
+  den1 <- det(t(Pm) %*% Sstar %*% Pm)
+
+  den2 <- 1
+  for (i in seq_along(m)) {
+    ri <- m[i] - 1
+    tr_i <- sum(diag(Qt[[i]] %*% Sstar))
+    den2 <- den2 * (tr_i / ri)^ri
+  }
+
+  as.numeric(num / (den1 * den2))
+}
+
+
+## najprv S, potom S* = Omega^{-1/2} S Omega^{-1/2}
+lambdaStarSStar <- function(X, m, Omega) {
+  S <- X %*% t(X)
+  Omg_mhalf <- OmegaInvSqrt(Omega)
+  Sstar <- Omg_mhalf %*% S %*% Omg_mhalf
+  lambdaStarDef(Sstar, m)
+}
+
+## ----------------------------
+## Monte Carlo test pod H0
+## ----------------------------
+
+Nsim <- 2000
+alpha <- 0.05
+
+LambdaHodnoty <- numeric(Nsim)
+
+for (s in 1:Nsim) {
+  sim <- simulacia_X_H0(n, m)
+  LambdaHodnoty[s] <- lambdaStarSStar(sim$X, m, sim$Omega)
+}
+
+## testovacia štatistika
+testovaciaStatistika <- (-n) * log(LambdaHodnoty)
+
+## kritická hodnota
+kriticka <- approx(
+  x = FNlog,
+  y = xNlog,
+  xout = 1 - alpha,
+  rule = 2
+)$y
+
+## zamietnutia
+reject <- mean(testovaciaStatistika > kriticka)
+
+cat("Empirická hladina testu:", reject, "\n")
+cat("Teoretická hladina:", alpha, "\n")
+```
+
+## Graficky
+```{r}
+sim <- simulacia_X_H0(n, m)
+lambda_obs <- lambdaStarSStar(sim$X, m, sim$Omega)
+lambda_obs <- (-n)*log(lambda_obs)
+
+## graf
+hist(testovaciaStatistika,
+     probability = TRUE,
+     breaks = 50,
+     main = expression(paste("Hustota pre ", -n*log(Lambda["*"]), " pod ", H[0])),
+     xlab = expression(-n*log(Lambda["*"])),
+     border = "white",
+     col = "grey85")
+
+## teoretická hustota z CF
+lines(xNlog, fNlog, lwd = 2, col = "red")
+
+## chí-kvadrát aproximácia
+xChi <- seq(min(testovaciaStatistika), max(testovaciaStatistika), length.out = 2000)
+lines(xChi, dchisq(xChi, df = df), lwd = 2, col = "darkgreen", lty = 2)
+
+## kritická hodnota
+abline(v = kriticka, col = "blue", lwd = 2, lty = 2)
+
+## hodnota štatistiky z dát
+if (!is.na(lambda_obs)) {
+  abline(v = lambda_obs, col = "black", lwd = 2, lty = 3)
+}
+
+legend("topright",
+       legend = c("Simulácia",
+                  "Teoretická hustota z CF",
+                  paste0("Chi-sq(", df, ")"),
+                  expression(chi[1-alpha]^2),
+                  expression(lambda[obs])),
+       col = c("grey40", "red", "darkgreen", "blue", "black"),
+       lwd = c(6, 2, 2, 2, 2),
+       lty = c(1, 1, 2, 2, 3),
+       bty = "n")
+```
+
+
