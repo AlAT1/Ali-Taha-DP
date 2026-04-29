@@ -1,0 +1,2701 @@
+---
+title: "DP5"
+author: "Ali Ali Taha"
+date: "2026-03-09"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning=FALSE, message=FALSE)
+```
+
+# Overenie štruktúry v dátach
+## Knižnice
+```{r kniznice}
+library(tidyquant)
+library(tidyverse)
+library(lubridate)
+library(ComplexHeatmap)
+library(CharFunToolR)
+```
+
+## Výnosy
+```{r vynosy}
+denneVynosy <- readRDS("DP_data/prices_daily_adjusted_long.rds")
+sp500 <- read_csv("DP_data/sp500_metadata.csv", show_col_types = FALSE)
+symbolyKompletne <- read_csv("DP_data/complete_symbols.csv", show_col_types = FALSE)$symbol
+
+vynosySpravne <- denneVynosy %>%
+  filter(symbol %in% symbolyKompletne)
+
+agregovaneVynosy <- vynosySpravne %>%
+  group_by(symbol) %>%
+  tq_transmute(
+    select = adjusted,
+    mutate_fun = periodReturn,
+    period = "weekly",
+    type = "log",
+    col_rename = "r"
+  ) %>%
+  ungroup()
+```
+
+## Kontrola rozdelenia
+```{r kontr. rozd.}
+rokAnalyzyOd <- 2005
+rokAnalyzyDo <- 2025
+
+vybraneSymboly <- c("AAPL", "MSFT", "EA", "JPM", "AMD", "TSCO", "XOM")
+
+vybraneSymboly <- intersect(vybraneSymboly, symbolyKompletne)
+
+cat("Vybrané spoločnosti:", paste(vybraneSymboly, collapse = ", "), "\n")
+
+vynosyWide <- agregovaneVynosy %>%
+  filter(
+    symbol %in% vybraneSymboly,
+    year(date) >= rokAnalyzyOd,
+    year(date) <= rokAnalyzyDo
+  ) %>%
+  dplyr::select(date, symbol, r) %>%
+  pivot_wider(names_from = symbol, values_from = r) %>%
+  arrange(date)
+
+vybraneX <- vynosyWide %>%
+  dplyr::select(-date) %>%
+  as.data.frame()
+
+nafitujT <- function(x) {
+  x <- x[is.finite(x)]
+  
+  tryCatch(
+    {
+      MASS::fitdistr(x, densfun = "t")
+    },
+    error = function(e) {
+      NULL
+    }
+  )
+}
+
+testJarqueBera <- function(x) {
+  x <- x[is.finite(x)]
+  n <- length(x)
+  
+  x_centered <- x - mean(x)
+  m2 <- mean(x_centered^2)
+  m3 <- mean(x_centered^3)
+  m4 <- mean(x_centered^4)
+  
+  skewness <- m3 / (m2^(3/2))
+  excess_kurtosis <- m4 / (m2^2) - 3
+  
+  tibble(
+    skewness = skewness,
+    excess_kurtosis = excess_kurtosis
+  )
+}
+
+vypocitajStatistiky <- function(x, symbol) {
+  x <- x[is.finite(x)]
+  n <- length(x)
+  
+  priemX <- mean(x)
+  sdX <- sd(x)
+  
+  set.seed(123)
+  x_shapiro <- if (n > 5000) sample(x, 5000) else x
+  
+  shapiro_p <- tryCatch(
+    shapiro.test(x_shapiro)$p.value,
+    error = function(e) NA_real_
+  )
+  
+  loglik_norm <- sum(dnorm(x, mean = priemX, sd = sdX, log = TRUE))
+  AIC_norm <- -2 * loglik_norm + 2 * 2
+  
+  fit_t <- nafitujT(x)
+  
+  if (!is.null(fit_t)) {
+    t_m <- unname(fit_t$estimate["m"])
+    t_s <- unname(fit_t$estimate["s"])
+    t_df <- unname(fit_t$estimate["df"])
+    loglik_t <- fit_t$loglik
+    AIC_t <- -2 * loglik_t + 2 * 3
+  } else {
+    t_m <- NA_real_
+    t_s <- NA_real_
+    t_df <- NA_real_
+    loglik_t <- NA_real_
+    AIC_t <- NA_real_
+  }
+  
+  tibble(
+    symbol = symbol,
+    n = n,
+    mean = priemX,
+    sd = sdX,
+    shapiro_p = shapiro_p,
+    t_df = t_df,
+    AIC_normal = AIC_norm,
+    AIC_t = AIC_t,
+    lepsi_model_podla_AIC = ifelse(is.finite(AIC_t) & AIC_t < AIC_norm,
+                                   "Studentovo t-rozdelenie",
+                                   "normálne rozdelenie")
+  )
+}
+
+normalitaTabulka <- map_dfr(
+  colnames(vybraneX),
+  ~ vypocitajStatistiky(vybraneX[[.x]], .x)
+)
+
+normalitaTabulka %>%
+  mutate(
+    mean = signif(mean, 4),
+    sd = signif(sd, 4),
+    shapiro_p = signif(shapiro_p, 4),
+    t_df = signif(t_df, 4),
+    AIC_normal = round(AIC_normal, 2),
+    AIC_t = round(AIC_t, 2)
+  ) %>%
+  print(n = Inf)
+
+for (sym in colnames(vybraneX)) {
+  
+  x <- vybraneX[[sym]]
+  x <- x[is.finite(x)]
+  
+  priemX <- mean(x)
+  sdX <- sd(x)
+  
+  fit_t <- nafitujT(x)
+  
+  meta_sym <- sp500 %>%
+    filter(symbol == sym) %>%
+    dplyr::select(symbol, gics_sector, gics_sub_industry) %>%
+    slice(1)
+  
+  par(mfrow = c(1, 1), mar = c(4.5, 4.5, 3, 1))
+  
+  hist(
+    x,
+    breaks = 50,
+    probability = TRUE,
+    main = paste("Histogram:", sym),
+    xlab = "Týždenné log-výnosy",
+    border = "gray70"
+  )
+  
+  lines(density(x), lwd = 2, col = "blue")
+  
+  curve(
+    dnorm(x, mean = priemX, sd = sdX),
+    add = TRUE,
+    lwd = 2,
+    col = "red"
+  )
+  
+  if (!is.null(fit_t)) {
+    t_m <- unname(fit_t$estimate["m"])
+    t_s <- unname(fit_t$estimate["s"])
+    t_df <- unname(fit_t$estimate["df"])
+    
+    curve(
+      dt((x - t_m) / t_s, df = t_df) / t_s,
+      add = TRUE,
+      lwd = 2,
+      col = "darkgreen"
+    )
+    
+    legend_text <- c(
+      "Empirická hustota",
+      "Normálne rozdelenie",
+      paste0("t-rozdelenie, df = ", round(t_df, 2))
+    )
+    legend_col <- c("blue", "red", "darkgreen")
+  } else {
+    legend_text <- c("Empirická hustota", "Normálne rozdelenie")
+    legend_col <- c("blue", "red")
+  }
+  
+  legend(
+    "topright",
+    legend = legend_text,
+    col = legend_col,
+    lty = 1,
+    lwd = 2,
+    cex = 0.75,
+    bty = "n"
+  )
+  
+  par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1))
+  qqnorm(
+    x,
+    main = paste("QQ-plot normálne:", sym),
+    xlab = "Teoretické kvantily N(0,1)",
+    ylab = "Empirické kvantily"
+  )
+  qqline(x, col = "red", lwd = 2)
+  
+  if (!is.null(fit_t)) {
+    probs <- ppoints(length(x))
+    theoretical_t <- t_m + t_s * qt(probs, df = t_df)
+    empirical <- sort(x)
+    
+    plot(
+      theoretical_t,
+      empirical,
+      main = paste("QQ-plot t-rozdelenie:", sym),
+      xlab = "Teoretické kvantily t-rozdelenia",
+      ylab = "Empirické kvantily"
+    )
+    abline(0, 1, col = "darkgreen", lwd = 2)
+  } else {
+    plot.new()
+    title(main = paste("t-fit zlyhal:", sym))
+  }
+}
+
+par(mfrow = c(1, 1))
+```
+
+## Funkcie
+```{r funkcie}
+betaParametre1 <- function(n, m) {
+  k <- length(m)
+  r <- m-1
+  
+  result <- data.frame()
+  
+  for (i in seq_along(m)) {
+    for (j in 1:r[i]) {
+      
+      alpha <- (n-k-m[i]+j)/2
+      beta  <- (r[i]-j)/2 + (j-1)/r[i]
+      
+      result <- rbind(result, data.frame(
+        i = i,
+        j = j,
+        mi = m[i],
+        alpha = alpha,
+        beta = beta
+      ))
+    }
+  }
+  
+  return(result)
+}
+
+betaParametre2 <- function(n, m) {
+  k <- length(m)
+  r <- m-1
+  
+  result <- data.frame()
+  
+  for (i in 1:(k-1)) {
+    
+    qi <- sum(r[(i+1):k])
+    
+    for (j in 1:r[i]) {
+      
+      alpha <- (n-k-qi-j)/2
+      beta  <- qi/2
+      
+      result <- rbind(result, data.frame(
+        i = i,
+        j = j,
+        qi = qi,
+        alpha = alpha,
+        beta = beta
+      ))
+    }
+  }
+  
+  return(result)
+}
+
+betaParametre3 <- function(n, m) {
+  k <- length(m)
+  r <- m - 1
+  
+  data.frame(
+    i = seq_along(m),
+    mi = m,
+    ri = r,
+    alpha = r*(n-1-k)/2,
+    beta  = r*k/2
+  )
+}
+
+charFunkcia <- function(t, n, m, coef0 = -n) {
+  parametre1 <- betaParametre1(n, m)
+  parametre2 <- betaParametre2(n, m)
+  parametre3 <- betaParametre3(n, m)
+  
+  cf <- rep(1 + 0i, length(t))
+  
+  for (i in seq_len(nrow(parametre1))) {
+    cf <- cf * cf_LogRV_Beta(
+      t     = t,
+      alpha = parametre1$alpha[i],
+      beta  = parametre1$beta[i],
+      coef  = coef0
+    )
+  }
+  
+  for (i in seq_len(nrow(parametre2))) {
+    cf <- cf * cf_LogRV_Beta(
+      t     = t,
+      alpha = parametre2$alpha[i],
+      beta  = parametre2$beta[i],
+      coef  = coef0
+    )
+  }
+  
+  for (i in seq_len(nrow(parametre3))) {
+    cf <- cf * cf_LogRV_Beta(
+      t     = t,
+      alpha = parametre3$alpha[i],
+      beta  = parametre3$beta[i],
+      coef  = coef0 * parametre3$ri[i]
+    )
+  }
+  
+  cf
+}
+
+hustotaLambdaStarZnlog <- function(u, xNlog, fNlog, n) {
+  xout <- (-n) * log(u)
+  f <- approx(x = xNlog, y = fNlog, xout = xout, rule = 2)$y
+  (n / u) * f
+}
+
+cdfLambdaStarZnlog <- function(u, xNlog, FNlog, n) {
+  xout <- (-n) * log(u)
+  Fval <- approx(x = xNlog, y = FNlog, xout = xout, rule = 2)$y
+  Fval[is.na(Fval) & xout < min(xNlog)] <- 0
+  Fval[is.na(Fval) & xout > max(xNlog)] <- 1
+  1 - Fval
+}
+
+Pm <- function(m) {
+  k <- length(m)
+  M <- matrix(0, nrow = sum(m), ncol = k)
+  start <- 1
+  for (i in seq_along(m)) {
+    idx <- start:(start + m[i] - 1)
+    M[idx, i] <- 1 / sqrt(m[i])
+    start <- start + m[i]
+  }
+  M
+}
+
+Qvln <- function(m) {
+  mTot <- sum(m)
+  out <- vector("list", length(m))
+  start <- 1
+  for (i in seq_along(m)) {
+    mi <- m[i]
+    idx <- start:(start + mi - 1)
+    Qi <- diag(mi) - matrix(1 / mi, mi, mi)
+    Qti <- matrix(0, mTot, mTot)
+    Qti[idx, idx] <- Qi
+    out[[i]] <- Qti
+    start <- start + mi
+  }
+  out
+}
+
+lambdaStarDef <- function(Sstar, m) {
+  Pm_mat <- Pm(m)
+  Qt <- Qvln(m)
+  
+  d_num <- determinant(Sstar, logarithm = TRUE)
+  d_den1 <- determinant(t(Pm_mat) %*% Sstar %*% Pm_mat, logarithm = TRUE)
+  
+  if (d_num$sign <= 0) stop("Sstar nie je PD.")
+  if (d_den1$sign <= 0) stop("Pm' Sstar Pm nie je PD.")
+  
+  log_num  <- as.numeric(d_num$modulus)
+  log_den1 <- as.numeric(d_den1$modulus)
+  
+  log_den2 <- 0
+  
+  for (i in seq_along(m)) {
+    ri <- m[i] - 1
+    if (ri <= 0) next
+    
+    tr_i <- sum(diag(Qt[[i]] %*% Sstar))
+    if (tr_i <= 0) stop(sprintf("Stopa v bloku %d nie je kladná.", i))
+    
+    log_den2 <- log_den2 + ri * log(tr_i / ri)
+  }
+  
+  logLambda <- log_num - log_den1 - log_den2
+  as.numeric(exp(logLambda))
+}
+```
+
+## Brute force hľadanie najväčšej UBS (rovnaké veľkosti blokov)
+```{r hladanie najv. UBS}
+rokyAkt <- c(2010)
+
+podla <- "gics_sector"
+CovCor <- "cov"
+alpha <- 0.05
+
+presnaPHodnota <- TRUE
+
+ulozKazdych <- 25
+suborParcialnychVylsedkov <- "results_list_partial.rds"
+suborParcialnychNaj <- "zatialNajlepsie.rds"
+
+vyberBlokovuPodmnozinu <- function(symbols, X, q) {
+  if (length(symbols) <= q) return(sort(symbols))
+
+  Z <- X[, symbols, drop = FALSE]
+  C <- suppressWarnings(cor(Z, use = "pairwise.complete.obs"))
+
+  if (all(!is.finite(C))) return(sort(symbols)[1:q])
+
+  priemKor <- rowMeans(C - diag(1, ncol(C)), na.rm = TRUE)
+
+  vol <- apply(Z, 2, sd, na.rm = TRUE)
+  dobraVol <- is.finite(vol) & vol > 0
+  referencnaVol <- median(vol[dobraVol], na.rm = TRUE)
+  if (!is.finite(referencnaVol)) referencnaVol <- 1
+  vol[!dobraVol] <- referencnaVol
+
+  poradiePodlaKor <- rank(-priemKor, ties.method = "first", na.last = "keep")
+  poradiePodlaVol  <- rank(abs(log(vol) - median(log(vol), na.rm = TRUE)), ties.method = "first", na.last = "keep")
+
+  skore <- poradiePodlaKor + poradiePodlaVol
+  skore[!is.finite(skore)] <- max(skore[is.finite(skore)], na.rm = TRUE) + 1000
+
+  vybrate <- names(sort(skore))[1:q]
+  sort(vybrate)
+}
+
+blokoveSkore <- function(S) {
+  d <- diag(S)
+  mimo <- S[lower.tri(S)]
+
+  priemDiag <- mean(d, na.rm = TRUE)
+  sdDiag   <- if (length(d) >= 2) sd(d, na.rm = TRUE) else 0
+  varKoefDiag   <- if (!is.finite(priemDiag) || abs(priemDiag) < 1e-10) Inf else sdDiag / abs(priemDiag)
+
+  priemMimo <- mean(mimo, na.rm = TRUE)
+  sdMimo   <- if (length(mimo) >= 2) sd(mimo, na.rm = TRUE) else 0
+  varKoefMimo   <- if (!is.finite(priemMimo) || abs(priemMimo) < 1e-10) Inf else sdMimo / abs(priemMimo)
+
+  list(
+    priemDiag = priemDiag,
+    sdDiag = sdDiag,
+    varKoefDiag = varKoefDiag,
+    priemMimo = priemMimo,
+    sdMimo = sdMimo,
+    varKoefMimo = varKoefMimo,
+    skore = varKoefDiag + varKoefMimo
+  )
+}
+
+medziSkore <- function(Sab) {
+  x <- as.vector(Sab)
+  priemX <- mean(x, na.rm = TRUE)
+  sdX   <- if (length(x) >= 2) sd(x, na.rm = TRUE) else 0
+  if (!is.finite(priemX) || abs(priemX) < 1e-10) return(Inf)
+  sdX / abs(priemX)
+}
+
+urobRocneOkna <- function(vektRokov) {
+  vektRokov <- sort(unique(vektRokov))
+  out <- list()
+  idx <- 1L
+  for (i in seq_along(vektRokov)) {
+    for (j in i:seq_along(vektRokov)) {
+      w <- vektRokov[i:j]
+      out[[idx]] <- w
+      idx <- idx + 1L
+    }
+  }
+  out
+}
+
+vypocitajPresnuPHodnotu <- function(n, m, lambdaData) {
+  ok <- TRUE
+
+  p1 <- betaParametre1(n, m)
+  p2 <- betaParametre2(n, m)
+  p3 <- betaParametre3(n, m)
+
+  if (nrow(p1) > 0 && any(!is.finite(p1$alpha) | !is.finite(p1$beta) | p1$alpha <= 0 | p1$beta <= 0)) ok <- FALSE
+  if (nrow(p2) > 0 && any(!is.finite(p2$alpha) | !is.finite(p2$beta) | p2$alpha <= 0 | p2$beta <= 0)) ok <- FALSE
+  if (nrow(p3) > 0 && any(!is.finite(p3$alpha) | !is.finite(p3$beta) | p3$alpha <= 0 | p3$beta <= 0)) ok <- FALSE
+
+  if (!ok) return(NA_real_)
+
+  out <- tryCatch({
+    optionsCF <- list()
+    optionsCF$isPlot <- FALSE
+
+    inv <- cf2DistGP(
+      cf = function(t) charFunkcia(t, n, m),
+      options = optionsCF
+    )
+    1 - approx(x = inv$x, y = inv$cdf, xout = lambdaData, rule = 2)$y
+  }, error = function(e) NA_real_)
+
+  as.numeric(out)
+}
+
+najdiNajlepsiuKombinaciu <- function(kandidatnaMaticaVynosov, metadataVyberu, firiemVBloku, nBlokov) {
+  kandidatneBloky <- metadataVyberu %>%
+    dplyr::count(block, name = "nFiriem") %>%
+    dplyr::filter(nFiriem >= firiemVBloku) %>%
+    dplyr::pull(block)
+
+  if (length(kandidatneBloky) < nBlokov) return(NULL)
+
+  blokoveVysledky <- lapply(kandidatneBloky, function(b) {
+    symbolyBloku <- metadataVyberu %>%
+      dplyr::filter(block == b) %>%
+      dplyr::pull(symbol)
+
+    vybrate <- vyberBlokovuPodmnozinu(symbolyBloku, kandidatnaMaticaVynosov, firiemVBloku)
+
+    Zb <- kandidatnaMaticaVynosov[, vybrate, drop = FALSE]
+    Sb <- suppressWarnings(cov(Zb, use = "pairwise.complete.obs"))
+    Cb <- suppressWarnings(cor(Zb, use = "pairwise.complete.obs"))
+
+    if (any(!is.finite(Sb)) || any(!is.finite(Cb))) return(NULL)
+
+    bs <- blokoveSkore(Sb)
+
+    data.frame(
+      block = b,
+      pocetDostupnych = length(symbolyBloku),
+      varKoefDiag = bs$varKoefDiag,
+      varKoefMimo = bs$varKoefMimo,
+      within_skore = bs$skore,
+      mean_within_cov = bs$priemMimo,
+      mean_within_corr = mean(Cb[lower.tri(Cb)], na.rm = TRUE),
+      symbols = paste(vybrate, collapse = ", "),
+      stringsAsFactors = FALSE
+    )
+  })
+
+  lokalneBlokoveZoradenie <- dplyr::bind_rows(blokoveVysledky) %>%
+    dplyr::arrange(within_skore, dplyr::desc(mean_within_corr))
+
+  if (nrow(lokalneBlokoveZoradenie) < nBlokov) return(NULL)
+
+  lokalneTopBloky <- head(lokalneBlokoveZoradenie$block, nrow(lokalneBlokoveZoradenie))
+
+  lokalneBlokoveSymboly <- setNames(
+    strsplit(lokalneBlokoveZoradenie$symbols[match(lokalneTopBloky, lokalneBlokoveZoradenie$block)], ", "),
+    lokalneTopBloky
+  )
+
+  lokalnyZoznamKombinacii <- combn(lokalneTopBloky, nBlokov, simplify = FALSE)
+
+  ohodnotLokalnyZoznam <- function(combo, X, lokalneBlokoveSymboly, firiemVBloku) {
+    syms <- unlist(lokalneBlokoveSymboly[combo], use.names = FALSE)
+    Z <- X[, syms, drop = FALSE]
+
+    S <- suppressWarnings(cov(Z, use = "pairwise.complete.obs"))
+    C <- suppressWarnings(cor(Z, use = "pairwise.complete.obs"))
+
+    if (any(!is.finite(S)) || any(!is.finite(C))) return(NULL)
+
+    idx <- rep(combo, each = firiemVBloku)
+    pos <- split(seq_along(idx), idx)
+
+    within_skores <- c()
+    cross_skores  <- c()
+    within_corrs  <- c()
+    cross_corrs   <- c()
+
+    for (b in combo) {
+      ids <- pos[[b]]
+      Sb <- S[ids, ids, drop = FALSE]
+      Cb <- C[ids, ids, drop = FALSE]
+
+      bs <- blokoveSkore(Sb)
+      within_skores <- c(within_skores, bs$skore)
+      within_corrs  <- c(within_corrs, Cb[lower.tri(Cb)])
+    }
+
+    for (i in 1:(length(combo) - 1)) {
+      for (j in (i + 1):length(combo)) {
+        ids_i <- pos[[combo[i]]]
+        ids_j <- pos[[combo[j]]]
+
+        Sab <- S[ids_i, ids_j, drop = FALSE]
+        Cab <- C[ids_i, ids_j, drop = FALSE]
+
+        cross_skores <- c(cross_skores, medziSkore(Sab))
+        cross_corrs  <- c(cross_corrs, as.vector(Cab))
+      }
+    }
+
+    data.frame(
+      combo = paste(combo, collapse = " | "),
+      combo_skore = mean(within_skores, na.rm = TRUE) + mean(cross_skores, na.rm = TRUE),
+      within_skore = mean(within_skores, na.rm = TRUE),
+      cross_skore = mean(cross_skores, na.rm = TRUE),
+      mean_within_corr = mean(within_corrs, na.rm = TRUE),
+      mean_cross_corr = mean(cross_corrs, na.rm = TRUE),
+      corr_gap = mean(within_corrs, na.rm = TRUE) - mean(cross_corrs, na.rm = TRUE),
+      stringsAsFactors = FALSE
+    )
+  }
+
+  lokalneZoradenieKombinacii <- purrr::map_dfr(
+    lokalnyZoznamKombinacii,
+    ~ ohodnotLokalnyZoznam(
+      combo = .x,
+      X = kandidatnaMaticaVynosov,
+      lokalneBlokoveSymboly = lokalneBlokoveSymboly,
+      firiemVBloku = firiemVBloku
+    )
+  ) %>%
+    dplyr::arrange(combo_skore, dplyr::desc(corr_gap))
+
+  if (nrow(lokalneZoradenieKombinacii) == 0) return(NULL)
+
+  lokalneNajKombinacie <- strsplit(lokalneZoradenieKombinacii$combo[1], " \\| ")[[1]]
+  lokalneNajSymboly <- unlist(lokalneBlokoveSymboly[lokalneNajKombinacie], use.names = FALSE)
+
+  list(
+    najlepsiaKombinacia = lokalneNajKombinacie,
+    najlepsieSymboly = lokalneNajSymboly
+  )
+}
+
+ohodnotNastavenie <- function(years, firiemVBloku, nBlokov, kandidatnaMaticaVynosov, metadataVyberu, verbose = FALSE) {
+  if (ncol(kandidatnaMaticaVynosov) < firiemVBloku * nBlokov) {
+    if (verbose) cat("FAIL: too few columns in kandidatnaMaticaVynosov:", ncol(kandidatnaMaticaVynosov), "\n")
+    return(NULL)
+  }
+
+  best <- najdiNajlepsiuKombinaciu(
+    kandidatnaMaticaVynosov = kandidatnaMaticaVynosov,
+    metadataVyberu = metadataVyberu,
+    firiemVBloku = firiemVBloku,
+    nBlokov = nBlokov
+  )
+
+  if (is.null(best)) {
+    if (verbose) cat("FAIL: najdiNajlepsiuKombinaciu returned NULL\n")
+    return(NULL)
+  }
+
+  vybX <- kandidatnaMaticaVynosov[, best$najlepsieSymboly, drop = FALSE]
+  
+  
+  
+  vybX <- vybX[complete.cases(vybX), , drop = FALSE]
+
+  if (verbose) {
+    cat("Selected symbols:", paste(best$najlepsieSymboly, collapse = ", "), "\n")
+    cat("Rows after complete.cases:", nrow(vybX), "\n")
+    cat("Cols after selection:", ncol(vybX), "\n")
+  }
+
+  if (nrow(vybX) <= 5) {
+    if (verbose) cat("FAIL: too few complete rows after selection\n")
+    return(NULL)
+  }
+
+  if (ncol(vybX) != firiemVBloku * nBlokov) {
+    if (verbose) cat("FAIL: wrong number of selected columns\n")
+    return(NULL)
+  }
+
+  S <- if (CovCor == "cor") cor(vybX) else cov(vybX)
+
+  if (any(!is.finite(S))) {
+    if (verbose) cat("FAIL: S has non-finite entries\n")
+    return(NULL)
+  }
+
+  m <- rep(firiemVBloku, nBlokov)
+  names(m) <- best$najlepsiaKombinacia
+
+  n <- nrow(vybX)
+  df <- (sum(m) * (sum(m) + 1)) / 2 - (length(m) * (length(m) + 3)) / 2
+
+  LambdaStarData <- tryCatch(lambdaStarDef(S, m), error = function(e) NA_real_)
+
+  if (!is.finite(LambdaStarData) || LambdaStarData <= 0) {
+    if (verbose) cat("FAIL: invalid LambdaStarData =", LambdaStarData, "\n")
+    return(NULL)
+  }
+
+  lambdaData <- (-n) * log(LambdaStarData)
+  asymptotickaP <- 1 - pchisq(lambdaData, df = df)
+
+  pPresna <- NA_real_
+  najdeneAsym <- is.finite(asymptotickaP) & (asymptotickaP >= alpha)
+  najdeneFin <- najdeneAsym
+
+  if (isTRUE(presnaPHodnota)) {
+    pPresna <- tryCatch(
+      vypocitajPresnuPHodnotu(
+        n = n,
+        m = m,
+        lambdaData = lambdaData
+      ),
+      error = function(e) NA_real_
+    )
+
+    if (is.finite(pPresna)) {
+      najdeneFin <- pPresna >= alpha
+    } else {
+      najdeneFin <- FALSE
+    }
+  }
+
+  if (verbose) {
+    cat(
+      "SUCCESS:",
+      "Lambda* =", LambdaStarData,
+      "| lambda =", lambdaData,
+      "| asymptotickaP =", asymptotickaP,
+      "| pPresna =", pPresna,
+      "\n"
+    )
+  }
+
+  tibble::tibble(
+    odRoku = min(years),
+    doRoku = max(years),
+    pocetRokov = length(years),
+    years = paste(years, collapse = ", "),
+    firiemVBloku = firiemVBloku,
+    nBlokov = nBlokov,
+    celkovaVelkost = firiemVBloku * nBlokov,
+    nPoz = n,
+    LambdaStarData = LambdaStarData,
+    lambdaData = lambdaData,
+    df = df,
+    asymptotickaP = asymptotickaP,
+    pPresna = pPresna,
+    najdeneAsym = najdeneAsym,
+    najdeneFin = najdeneFin,
+    najlepsiaKombinacia = paste(best$najlepsiaKombinacia, collapse = " | "),
+    najlepsieSymboly = paste(best$najlepsieSymboly, collapse = ", ")
+  )
+}
+
+jeLepsiKandidat <- function(novyVysledok, staryVysledok) {
+  if (is.null(staryVysledok)) return(TRUE)
+  if (!isTRUE(novyVysledok$najdeneFin[1])) return(FALSE)
+
+  staryUspesny <- isTRUE(staryVysledok$najdeneFin[1])
+  if (!staryUspesny) return(TRUE)
+
+  novaVelkost <- novyVysledok$celkovaVelkost[1]
+  staraVelkost <- staryVysledok$celkovaVelkost[1]
+
+  novyPocetFiriemVBloku <- novyVysledok$firiemVBloku[1]
+  staryPocetFiriemVBloku <- staryVysledok$firiemVBloku[1]
+
+  novyPocetBlokov <- novyVysledok$nBlokov[1]
+  staryPocetBlokov <- staryVysledok$nBlokov[1]
+
+  novaP <- dplyr::coalesce(novyVysledok$pPresna[1], novyVysledok$asymptotickaP[1])
+  staraP <- dplyr::coalesce(staryVysledok$pPresna[1], staryVysledok$asymptotickaP[1])
+
+  (novaVelkost > staraVelkost) ||
+    (novaVelkost == staraVelkost && novyPocetFiriemVBloku > staryPocetFiriemVBloku) ||
+    (novaVelkost == staraVelkost && novyPocetFiriemVBloku == staryPocetFiriemVBloku && novyPocetBlokov > staryPocetBlokov) ||
+    (novaVelkost == staraVelkost && novyPocetFiriemVBloku == staryPocetFiriemVBloku && novyPocetBlokov == staryPocetBlokov && novaP > staraP)
+}
+
+rocneOkna <- urobRocneOkna(vektRokov = rokyAkt)
+
+zoznamVysledkov <- list()
+zatialNajlepsie <- NULL
+idx <- 1L
+nOhodnotene <- 0L
+nNenullove <- 0L
+
+cat("Počet okien rokov:", length(rocneOkna), "\n")
+
+for (years in rocneOkna) {
+  oknoData <- agregovaneVynosy %>%
+    dplyr::filter(lubridate::year(date) %in% years)
+
+  sirokeVynosyDocasne <- oknoData %>%
+    dplyr::select(date, symbol, r) %>%
+    tidyr::pivot_wider(names_from = symbol, values_from = r) %>%
+    dplyr::arrange(date)
+
+  vynosyDocasne <- sirokeVynosyDocasne %>%
+    dplyr::select(-date) %>%
+    as.data.frame()
+
+  metadataDocasne <- sp500 %>%
+    dplyr::filter(symbol %in% colnames(vynosyDocasne)) %>%
+    dplyr::transmute(symbol, block = .data[[podla]])
+
+  poctyBlokov <- metadataDocasne %>%
+    dplyr::count(block, name = "nFiriem")
+
+  if (nrow(poctyBlokov) == 0) next
+
+  maxPocetFiriemVBloku <- max(poctyBlokov$nFiriem)
+  if (!is.finite(maxPocetFiriemVBloku) || maxPocetFiriemVBloku < 2) next
+
+  for (firiemVBloku in 3:maxPocetFiriemVBloku) {
+    pocetKandidatov <- sum(poctyBlokov$nFiriem >= firiemVBloku)
+    maxPocetBlokov <- pocetKandidatov
+
+    if (maxPocetBlokov < 2) next
+
+    for (nBlokov in 2:maxPocetBlokov) {
+      nOhodnotene <- nOhodnotene + 1L
+
+      ans <- ohodnotNastavenie(
+        years = years,
+        firiemVBloku = firiemVBloku,
+        nBlokov = nBlokov,
+        kandidatnaMaticaVynosov = vynosyDocasne,
+        metadataVyberu = metadataDocasne
+      )
+
+      if (!is.null(ans)) {
+        zoznamVysledkov[[idx]] <- ans
+        idx <- idx + 1L
+        nNenullove <- nNenullove + 1L
+
+        if (jeLepsiKandidat(ans, zatialNajlepsie)) {
+          zatialNajlepsie <- ans
+          cat(
+            "\nNOVÉ BEST SO FAR -> roky:",
+            ans$years[1],
+            "| firiemVBloku:", ans$firiemVBloku[1],
+            "| pocetBlokov:", ans$nBlokov[1],
+            "| celkovaVelkost:", ans$celkovaVelkost[1],
+            "| pPresna:", signif(ans$pPresna[1], 4),
+            "| asymptotickaP:", signif(ans$asymptotickaP[1], 4),
+            "\n"
+          )
+        }
+
+        if (nOhodnotene %% ulozKazdych == 0) {
+          saveRDS(zoznamVysledkov, suborParcialnychVylsedkov)
+          saveRDS(zatialNajlepsie, suborParcialnychNaj)
+          cat(
+            "Progress:",
+            nOhodnotene,
+            "nastavení, nenulových výsledkov:",
+            nNenullove,
+            "\n"
+          )
+        }
+      }
+    }
+  }
+}
+
+
+if (length(zoznamVysledkov) == 0) {
+  cat("\nresults_list je prázdny.\n")
+} else {
+  vysledkyBF <- dplyr::bind_rows(zoznamVysledkov)
+
+  if (!"najdeneAsym" %in% names(vysledkyBF)) {
+    vysledkyBF <- vysledkyBF %>%
+      dplyr::mutate(najdeneAsym = is.finite(asymptotickaP) & (asymptotickaP >= alpha))
+  }
+
+  vysledkyBF <- vysledkyBF %>%
+    dplyr::mutate(
+      najdeneAsym = is.finite(asymptotickaP) & (asymptotickaP >= alpha),
+      najdeneFin = ifelse(
+        is.finite(pPresna),
+        pPresna >= alpha,
+        najdeneAsym
+      )
+    )
+
+  topFinal <- vysledkyBF %>%
+    dplyr::filter(najdeneFin) %>%
+    dplyr::arrange(
+      dplyr::desc(celkovaVelkost),
+      dplyr::desc(firiemVBloku),
+      dplyr::desc(nBlokov),
+      dplyr::desc(pocetRokov),
+      dplyr::desc(dplyr::coalesce(pPresna, asymptotickaP))
+    )
+
+  cat("\nPočet vyhodnotených nastavení:", nOhodnotene, "\n")
+  cat("Počet nenulových výsledkov:", nNenullove, "\n")
+  cat("Počet nastavení, kde UBS neodmietneme:", nrow(topFinal), "\n\n")
+
+  print(
+    topFinal %>%
+      dplyr::select(
+        odRoku, doRoku, pocetRokov,
+        firiemVBloku, nBlokov, celkovaVelkost,
+        nPoz, LambdaStarData, lambdaData, df,
+        asymptotickaP, pPresna, najlepsiaKombinacia
+      ),
+    n = 30
+  )
+
+  cat("\nZATIAĽ NAJLEPŠIA UBS:\n")
+  print(zatialNajlepsie, width = Inf)
+
+  saveRDS(vysledkyBF, "vysledkyBF.rds")
+  saveRDS(topFinal, "topFinal.rds")
+  saveRDS(zatialNajlepsie, "zatialNajlepsie_final.rds")
+}
+```
+
+## Overenie kombinácií z jedného roku v inom roku
+```{r overenie v rokoch}
+rokPovodny <- 2010
+rokOverenia <- 2007
+alfaOverenie <- alpha
+
+if (exists("vysledkyBF")) {
+  vysledkyBFPovodne <- vysledkyBF
+} else {
+  vysledkyBFPovodne <- readRDS("vysledkyBF.rds")
+}
+
+kombinacieUBSPovodne <- vysledkyBFPovodne %>%
+  dplyr::filter(
+    odRoku == rokPovodny,
+    doRoku == rokPovodny,
+    najdeneFin
+  ) %>%
+  dplyr::distinct(
+    firiemVBloku,
+    nBlokov,
+    celkovaVelkost,
+    najlepsiaKombinacia,
+    najlepsieSymboly,
+    .keep_all = TRUE
+  ) %>%
+  dplyr::arrange(
+    dplyr::desc(celkovaVelkost),
+    dplyr::desc(firiemVBloku),
+    dplyr::desc(nBlokov),
+    dplyr::desc(pPresna)
+  )
+
+cat("Počet kombinácií, kde sa UBS našla v roku", rokPovodny, ":", 
+    nrow(kombinacieUBSPovodne), "\n\n")
+
+otestujKombinaciuVRoku <- function(riadok, rokTestu) {
+  
+  symboly <- strsplit(riadok$najlepsieSymboly, ", ")[[1]]
+  blokyNazvy <- strsplit(riadok$najlepsiaKombinacia, " \\| ")[[1]]
+  
+  m <- rep(riadok$firiemVBloku, riadok$nBlokov)
+  names(m) <- blokyNazvy
+  
+  data_test <- agregovaneVynosy %>%
+    dplyr::filter(
+      lubridate::year(date) == rokTestu,
+      symbol %in% symboly
+    ) %>%
+    dplyr::select(date, symbol, r) %>%
+    tidyr::pivot_wider(names_from = symbol, values_from = r) %>%
+    dplyr::arrange(date)
+  
+  chybajuceSymboly <- setdiff(symboly, colnames(data_test))
+  
+  if (length(chybajuceSymboly) > 0) {
+    return(tibble::tibble(
+      rokTestu = rokTestu,
+      uspesneOtestovane = FALSE,
+      problem = paste("Chýbajú symboly:", paste(chybajuceSymboly, collapse = ", ")),
+      nPozNovsi = NA_integer_,
+      LambdaStarDataNovsia = NA_real_,
+      lambdaDataNovsia = NA_real_,
+      dfNovsie = NA_real_,
+      asymptotickaPNovsia = NA_real_,
+      pPresnaNovsia = NA_real_,
+      najdeneAsymNovsie = FALSE,
+      najdenePresneNovsie = FALSE,
+      najdeneFinNovsie = FALSE
+    ))
+  }
+  
+  testX <- data_test %>%
+    dplyr::select(dplyr::all_of(symboly)) %>%
+    as.data.frame()
+  
+  testX <- testX[complete.cases(testX), , drop = FALSE]
+  
+  if (nrow(testX) <= ncol(testX)) {
+    return(tibble::tibble(
+      rokTestu = rokTestu,
+      uspesneOtestovane = FALSE,
+      problem = paste0(
+        "Príliš málo úplných pozorovaní: n = ", nrow(testX),
+        ", počet firiem = ", ncol(testX)
+      ),
+      nPozNovsi = nrow(testX),
+      LambdaStarDataNovsia = NA_real_,
+      lambdaDataNovsia = NA_real_,
+      dfNovsie = NA_real_,
+      asymptotickaPNovsia = NA_real_,
+      pPresnaNovsia = NA_real_,
+      najdeneAsymNovsie = FALSE,
+      najdenePresneNovsie = FALSE,
+      najdeneFinNovsie = FALSE
+    ))
+  }
+  
+  testS <- if (CovCor == "cor") cor(testX) else cov(testX)
+  
+  testDF <- (sum(m) * (sum(m) + 1)) / 2 -
+    (length(m) * (length(m) + 3)) / 2
+  
+  testLambdaStarData <- tryCatch(
+    lambdaStarDef(testS, m),
+    error = function(e) NA_real_
+  )
+  
+  if (!is.finite(testLambdaStarData) || testLambdaStarData <= 0) {
+    return(tibble::tibble(
+      rokTestu = rokTestu,
+      uspesneOtestovane = FALSE,
+      problem = "Nepodarilo sa vypočítať platnú hodnotu Lambda*.",
+      nPozNovsi = nrow(testX),
+      LambdaStarDataNovsia = testLambdaStarData,
+      lambdaDataNovsia = NA_real_,
+      dfNovsie = testDF,
+      asymptotickaPNovsia = NA_real_,
+      pPresnaNovsia = NA_real_,
+      najdeneAsymNovsie = FALSE,
+      najdenePresneNovsie = FALSE,
+      najdeneFinNovsie = FALSE
+    ))
+  }
+  
+  testN <- nrow(testX)
+  lambdaData_test <- (-testN) * log(testLambdaStarData)
+  asymptotickaP_test <- 1 - pchisq(lambdaData_test, df = testDF)
+  
+  testPPresna <- tryCatch(
+    vypocitajPresnuPHodnotu(
+      n = testN,
+      m = m,
+      lambdaData = lambdaData_test
+    ),
+    error = function(e) NA_real_
+  )
+  
+  testNajdeneAsym <- is.finite(asymptotickaP_test) &&
+    asymptotickaP_test >= alfaOverenie
+  
+  testNajdenePresne <- is.finite(testPPresna) &&
+    testPPresna >= alfaOverenie
+  
+  testNajdeneFin <- if (is.finite(testPPresna)) {
+    testNajdenePresne
+  } else {
+    testNajdeneAsym
+  }
+  
+  tibble::tibble(
+    rokTestu = rokTestu,
+    uspesneOtestovane = TRUE,
+    problem = NA_character_,
+    nPozNovsi = testN,
+    LambdaStarDataNovsia = testLambdaStarData,
+    lambdaDataNovsia = lambdaData_test,
+    dfNovsie = testDF,
+    asymptotickaPNovsia = asymptotickaP_test,
+    pPresnaNovsia = testPPresna,
+    najdeneAsymNovsie = testNajdeneAsym,
+    najdenePresneNovsie = testNajdenePresne,
+    najdeneFinNovsie = testNajdeneFin
+  )
+}
+
+vysledkyPovodneOvereneNovsie <- purrr::map_dfr(
+  seq_len(nrow(kombinacieUBSPovodne)),
+  function(i) {
+    riadok <- kombinacieUBSPovodne[i, ]
+    
+    bind_cols(
+      riadok %>%
+        dplyr::select(
+          odRoku,
+          doRoku,
+          firiemVBloku,
+          nBlokov,
+          celkovaVelkost,
+          nPoz,
+          asymptotickaP,
+          pPresna,
+          najlepsiaKombinacia,
+          najlepsieSymboly
+        ) %>%
+        dplyr::rename(
+          nPozPovodne = nPoz,
+          asymptotickaP_2007 = asymptotickaP,
+          pPresnaPovodna = pPresna
+        ),
+      otestujKombinaciuVRoku(riadok, rokOverenia)
+    )
+  }
+)
+
+vysledkyPovodneOvereneNovsie <- vysledkyPovodneOvereneNovsie %>%
+  dplyr::mutate(
+    rozhodnutieNovsie = dplyr::case_when(
+      !uspesneOtestovane ~ "neotestované",
+      najdeneFinNovsie ~ "UBS neodmietame aj v roku overenia",
+      TRUE ~ "UBS v roku overenia zamietame"
+    )
+  ) %>%
+  dplyr::arrange(
+    dplyr::desc(najdeneFinNovsie),
+    dplyr::desc(celkovaVelkost),
+    dplyr::desc(firiemVBloku),
+    dplyr::desc(nBlokov),
+    dplyr::desc(pPresnaNovsia)
+  )
+
+cat("\nPočet kombinácií z pôvodného roku, kde UBS neodmietame aj v roku overenia:",
+    sum(vysledkyPovodneOvereneNovsie$najdeneFinNovsie, na.rm = TRUE), "\n\n")
+
+print(
+  vysledkyPovodneOvereneNovsie %>%
+    dplyr::select(
+      firiemVBloku,
+      nBlokov,
+      celkovaVelkost,
+      nPozPovodne,
+      pPresnaPovodna,
+      nPozNovsi,
+      pPresnaNovsia,
+      asymptotickaPNovsia,
+      rozhodnutieNovsie,
+      najlepsiaKombinacia,
+      problem
+    ),
+  n = Inf,
+  width = Inf
+)
+
+saveRDS(
+  vysledkyPovodneOvereneNovsie,
+  paste0("vysledkyUBSNovsieOverene", rokOverenia, ".rds")
+)
+
+kombinacieNaGrafy <- vysledkyPovodneOvereneNovsie %>%
+  dplyr::filter(
+    uspesneOtestovane,
+    najdeneFinNovsie
+  ) %>%
+  dplyr::arrange(
+    dplyr::desc(celkovaVelkost),
+    dplyr::desc(firiemVBloku),
+    dplyr::desc(nBlokov),
+    dplyr::desc(pPresnaNovsia)
+  )
+
+cat(
+  "\nPočet kombinácií, pre ktoré sa budú kresliť heatmapy a grafy:",
+  nrow(kombinacieNaGrafy),
+  "\n\n"
+)
+
+maxPocetKombinaciiNaGraf <- Inf
+kombinacieNaGrafy <- kombinacieNaGrafy %>%
+  dplyr::slice_head(n = maxPocetKombinaciiNaGraf)
+
+pripravDataPreRok <- function(riadok, rokTestu) {
+  
+  symboly <- strsplit(riadok$najlepsieSymboly, ", ")[[1]]
+  blokyNazvy <- strsplit(riadok$najlepsiaKombinacia, " \\| ")[[1]]
+  
+  m <- rep(riadok$firiemVBloku, riadok$nBlokov)
+  names(m) <- blokyNazvy
+  
+  if (length(symboly) != sum(m)) {
+    stop("Počet symbolov sa nezhoduje so súčtom veľkostí blokov.")
+  }
+  
+  metaGraf <- tibble::tibble(
+    symbol = symboly,
+    block = rep(blokyNazvy, times = m)
+  ) %>%
+    dplyr::mutate(
+      symbol = factor(symbol, levels = symboly),
+      block = factor(block, levels = blokyNazvy)
+    )
+  
+  dataRok <- agregovaneVynosy %>%
+    dplyr::filter(
+      lubridate::year(date) == rokTestu,
+      symbol %in% symboly
+    ) %>%
+    dplyr::select(date, symbol, r) %>%
+    tidyr::pivot_wider(names_from = symbol, values_from = r) %>%
+    dplyr::arrange(date)
+  
+  chybajuce <- setdiff(symboly, colnames(dataRok))
+  
+  if (length(chybajuce) > 0) {
+    stop(
+      "V roku ", rokTestu, " chýbajú symboly: ",
+      paste(chybajuce, collapse = ", ")
+    )
+  }
+  
+  Xrok <- dataRok %>%
+    dplyr::select(dplyr::all_of(symboly)) %>%
+    as.data.frame()
+  
+  Xrok <- Xrok[complete.cases(Xrok), , drop = FALSE]
+  
+  if (nrow(Xrok) <= ncol(Xrok)) {
+    stop(
+      "V roku ", rokTestu, " je málo úplných pozorovaní: n = ",
+      nrow(Xrok), ", p = ", ncol(Xrok)
+    )
+  }
+  
+  if (!identical(colnames(Xrok), symboly)) {
+    stop("Poradie stĺpcov Xrok sa nezhoduje s poradím symbolov.")
+  }
+  
+  list(
+    X = Xrok,
+    meta = metaGraf,
+    m = m,
+    symboly = symboly,
+    blokyNazvy = blokyNazvy
+  )
+}
+
+vykresliHeatmapuUBS <- function(X, meta, rokTestu, nazovKombinacie) {
+  
+  R <- if (CovCor == "cor") {
+    cor(X)
+  } else {
+    cov(X)
+  }
+  
+  ord <- order(meta$block, meta$symbol)
+  zoradeneR <- R[ord, ord, drop = FALSE]
+  zoradeneBloky <- meta$block[ord]
+  
+  ComplexHeatmap::draw(
+    ComplexHeatmap::Heatmap(
+      zoradeneR,
+      name = CovCor,
+      show_row_names = FALSE,
+      show_column_names = FALSE,
+      border = TRUE,
+      row_split = zoradeneBloky,
+      column_split = zoradeneBloky,
+      cluster_rows = FALSE,
+      cluster_columns = FALSE,
+      column_title = paste0(
+        "Heatmapa ", CovCor, " matice, rok ", rokTestu,
+        "\n", nazovKombinacie
+      )
+    )
+  )
+}
+
+vykresliKontroluUBS <- function(X, m, rokTestu, nazovKombinacie) {
+  
+  n <- nrow(X)
+  p <- ncol(X)
+  
+  S <- if (CovCor == "cor") {
+    cor(X)
+  } else {
+    cov(X)
+  }
+  
+  df <- (sum(m) * (sum(m) + 1)) / 2 -
+    (length(m) * (length(m) + 3)) / 2
+  
+  LambdaStarData <- lambdaStarDef(S, m)
+  lambdaData <- (-n) * log(LambdaStarData)
+  
+  asymptotickaP <- 1 - pchisq(lambdaData, df = df)
+  
+  pPresna <- tryCatch(
+    {
+      optionsCF <- list()
+      optionsCF$isPlot <- FALSE
+      invTmp <- cf2DistGP(
+        cf = function(t) {
+          charFunkcia(t, n, m)
+        },
+        options = optionsCF
+      )
+      
+      presna <- 1 - approx(
+        x = invTmp$x,
+        y = invTmp$cdf,
+        xout = lambdaData,
+        rule = 2
+      )$y
+      
+      plot(
+        invTmp$x,
+        dchisq(invTmp$x, df),
+        type = "l",
+        lwd = 2,
+        col = "green",
+        lty = 2,
+        ylim = c(0, max(c(invTmp$pdf, dchisq(invTmp$x, df)), na.rm = TRUE) * 1.15),
+        xlab = expression(lambda),
+        ylab = "Hustota",
+        main = paste0(
+          "Kontrola nulového rozdelenia, rok ", rokTestu,
+          "\n", nazovKombinacie
+        )
+      )
+      
+      lines(
+        invTmp$x,
+        invTmp$pdf,
+        type = "l",
+        lwd = 2,
+        col = "black"
+      )
+      
+      abline(
+        v = lambdaData,
+        col = "blue",
+        lwd = 2
+      )
+      
+      legend(
+        "topright",
+        legend = c("chi-kvadrát hustota", "hustota z CF", "lambda z dát"),
+        col = c("green", "black", "blue"),
+        lty = c(2, 1, 1),
+        lwd = c(2, 2, 2),
+        bty = "n",
+        cex = 0.85
+      )
+      
+      mtext(
+        paste0(
+          "n = ", n,
+          ", p = ", p,
+          ", df = ", df,
+          ", lambda = ", signif(lambdaData, 4),
+          ", p_presna = ", signif(presna, 4),
+          ", p_asym = ", signif(asymptotickaP, 4)
+        ),
+        side = 3,
+        line = 0.2,
+        cex = 0.75
+      )
+      
+      presna
+    },
+    error = function(e) {
+      
+      plot.new()
+      title(
+        main = paste0(
+          "Kontrola sa nepodarila, rok ", rokTestu,
+          "\n", nazovKombinacie
+        )
+      )
+      text(
+        0.5,
+        0.5,
+        paste(
+          "Chyba pri výpočte hustoty z CF alebo presnej p-hodnoty:\n",
+          conditionMessage(e)
+        ),
+        cex = 0.85
+      )
+      
+      NA_real_
+    }
+  )
+  
+  tibble::tibble(
+    rok = rokTestu,
+    n = n,
+    p = p,
+    df = df,
+    LambdaStarData = LambdaStarData,
+    lambdaData = lambdaData,
+    asymptotickaP = asymptotickaP,
+    pPresnaZGRAFU = pPresna
+  )
+}
+
+vysledkyGrafickejKontroly <- list()
+
+for (i in seq_len(nrow(kombinacieNaGrafy))) {
+  
+  riadok <- kombinacieNaGrafy[i, ]
+  
+  nazovKombinacie <- paste0(
+    "kombinácia: ",
+    riadok$najlepsiaKombinacia,
+    " | veľkosti blokov: ",
+    paste(rep(riadok$firiemVBloku, riadok$nBlokov), collapse = ", ")
+  )
+  
+  cat("\n========================================\n")
+  cat("Grafická kontrola kombinácie", i, "\n")
+  cat("Bloky:", riadok$najlepsiaKombinacia, "\n")
+  cat("Firmy:", riadok$najlepsieSymboly, "\n")
+  cat("========================================\n\n")
+  
+  for (rokGraf in c(rokPovodny, rokOverenia)) {
+    
+    cat("Kreslím rok:", rokGraf, "\n")
+    
+    dataGraf <- tryCatch(
+      pripravDataPreRok(riadok, rokGraf),
+      error = function(e) {
+        warning(
+          "Nepodarilo sa pripraviť dáta pre rok ",
+          rokGraf,
+          " pri kombinácii ",
+          i,
+          ": ",
+          conditionMessage(e)
+        )
+        NULL
+      }
+    )
+    
+    if (is.null(dataGraf)) next
+    
+    vykresliHeatmapuUBS(
+      X = dataGraf$X,
+      meta = dataGraf$meta,
+      rokTestu = rokGraf,
+      nazovKombinacie = nazovKombinacie
+    )
+    
+    vysledokKontroly <- vykresliKontroluUBS(
+      X = dataGraf$X,
+      m = dataGraf$m,
+      rokTestu = rokGraf,
+      nazovKombinacie = nazovKombinacie
+    )
+    
+    vysledkyGrafickejKontroly[[paste(i, rokGraf, sep = "_")]] <- vysledokKontroly %>%
+      dplyr::mutate(
+        poradieKombinacie = i,
+        najlepsiaKombinacia = riadok$najlepsiaKombinacia,
+        najlepsieSymboly = riadok$najlepsieSymboly
+      )
+  }
+}
+
+vysledkyGrafickejKontroly <- dplyr::bind_rows(vysledkyGrafickejKontroly)
+
+cat("\nSúhrn grafickej kontroly:\n")
+print(vysledkyGrafickejKontroly, width = Inf)
+
+saveRDS(
+  vysledkyGrafickejKontroly,
+  paste0(
+    "vysledkyGrafickejKontroly_",
+    rokPovodny,
+    "_",
+    rokOverenia,
+    ".rds"
+  )
+)
+```
+
+## Overenie štruktúry
+```{r overenie najv. komb. v danom obdobi}
+roky <- rokyAkt[1]:rokyAkt[length(rokyAkt)]
+najSymboly <- strsplit(zatialNajlepsie$najlepsieSymboly, ", ")[[1]]
+najKombinacia <- strsplit(zatialNajlepsie$najlepsiaKombinacia, " \\| ")[[1]]
+
+metaDanyRok <- sp500 %>%
+  filter(symbol %in% najSymboly) %>%
+  transmute(symbol, gics_sector, gics_sub_industry, block = .data[[podla]]) %>%
+  filter(block %in% najKombinacia) %>%
+  mutate(symbol = factor(symbol, levels = najSymboly)) %>%
+  arrange(block, symbol)
+
+dataVCasovomUseku <- agregovaneVynosy %>%
+  filter(year(date) %in% roky)
+
+maticaDanyRok <- dataVCasovomUseku %>%
+  filter(symbol %in% metaDanyRok$symbol) %>%
+  dplyr::select(date, symbol, r) %>%
+  pivot_wider(names_from = symbol, values_from = r) %>%
+  arrange(date)
+
+X <- maticaDanyRok %>%
+  dplyr::select(-date) %>%
+  as.data.frame()
+
+X <- X[complete.cases(X), , drop = FALSE]
+
+metaDanyRok <- metaDanyRok %>%
+  filter(symbol %in% colnames(X)) %>%
+  mutate(symbol = factor(symbol, levels = colnames(X))) %>%
+  arrange(block, symbol)
+
+zoradeneSymboly <- as.character(metaDanyRok$symbol)
+
+X <- X[, zoradeneSymboly, drop = FALSE]
+blokoveNazvy <- metaDanyRok$block
+
+bloky <- tibble(block = blokoveNazvy) %>%
+  count(block, name = "block_size")
+
+m <- bloky$block_size
+names(m) <- bloky$block
+
+n <- nrow(X)
+
+cat("Roky:", paste(roky, collapse = ", "), "\n")
+cat("Blokovanie podľa:", podla, "\n")
+cat("Vybrané bloky:", paste(names(m), collapse = " | "), "\n")
+cat("Počet týždňov n =", n, "\n")
+cat("Počet firiem m =", ncol(X), "\n")
+cat("Počet blokov k =", length(m), "\n\n")
+print(bloky, n = Inf)
+
+df <- (sum(m) * (sum(m) + 1)) / 2 - (length(m) * (length(m) + 3)) / 2
+
+parametre1 <- betaParametre1(n, m)
+parametre2 <- betaParametre2(n, m)
+parametre3 <- betaParametre3(n, m)
+print(parametre1)
+print(parametre2)
+print(parametre3)
+
+inv <- cf2DistGP(cf = function(t) {charFunkcia(t,n,m)})
+
+S <- cov(X)
+
+LambdaStarData <- lambdaStarDef(S, m) 
+
+lambdaData <- (-n)*log(LambdaStarData)
+
+presnaPhodnota <- 1 - approx(
+  x = inv$x,
+  y = inv$cdf,
+  xout = lambdaData,
+  rule = 2
+)$y
+
+cat("Lambda* z dát =", LambdaStarData, "\n")
+cat("lambda z dát =", lambdaData, "\n")
+cat("Asymptotické df =", df, "\n")
+cat("Asymptotická p-hodnota =", 1 - pchisq(lambdaData, df = df), "\n")
+cat("Presná p-hodnota =", format(presnaPhodnota, scientific = TRUE), "\n")
+
+plot(inv$x, dchisq(inv$x, df), type = "l", lwd = 2, col = "green", lty = 2, ylim=c(0,0.003))
+lines(inv$x, inv$pdf, type = "l", lwd = 2)
+abline(v = lambdaData, col = "blue", lwd = 2)
+
+legend("topright",
+       legend = c("chi-kvadrát hustota", "hustota z CF", "lambda z dát"),
+       col    = c("green", "black", "blue"),
+       lty    = c(2, 1, 1),
+       lwd    = c(2, 2, 2),
+       bty    = "n")
+
+if(CovCor=="cov") {
+  R <- cov(X)
+} else {
+  R <- cor(X)
+}
+
+ord <- order(metaDanyRok$block, metaDanyRok$symbol)
+zoradeneR <- R[ord, ord]
+zoradeneBloky <- metaDanyRok$block[ord]
+
+Heatmap(
+  zoradeneR,
+  name = "cov",
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  border = TRUE,
+  row_split = zoradeneBloky,
+  column_split = zoradeneBloky,
+  cluster_rows = FALSE,
+  cluster_columns = FALSE
+)
+```
+
+## Test UBS na všetkých firmách z vybraných blokov
+```{r plne bloky}
+odRoku <- 2021
+doRoku <- 2023
+
+urovenBlokovania <- "podovetvie"
+
+vybraneBloky <- c(
+  "Rail Transportation",
+  "Telecom Tower REITs"
+  )
+
+testAlpha <- if (exists("alpha")) alpha else 0.05
+
+blokyPodlaUrovne <- if (urovenBlokovania == "sektor") {
+  "gics_sector"
+} else {
+  "gics_sub_industry"
+}
+
+testMeta <- sp500 %>%
+  dplyr::distinct(symbol, .keep_all = TRUE) %>%
+  dplyr::filter(.data[[blokyPodlaUrovne]] %in% vybraneBloky) %>%
+  dplyr::transmute(
+    symbol,
+    gics_sector,
+    gics_sub_industry,
+    block = .data[[blokyPodlaUrovne]]
+  )
+
+if (exists("symbolyKompletne")) {
+  testMeta <- testMeta %>%
+    dplyr::filter(symbol %in% symbolyKompletne)
+}
+
+if (nrow(testMeta) == 0) {
+  stop("Po výbere blokov nezostala žiadna firma.")
+}
+
+nenajdeneBloky <- setdiff(vybraneBloky, unique(testMeta$block))
+if (length(nenajdeneBloky) > 0) {
+  warning(
+    "Tieto bloky sa v dátach nenašli alebo po očistení nemajú firmy: ",
+    paste(nenajdeneBloky, collapse = ", ")
+  )
+}
+
+testMeta <- testMeta %>%
+  dplyr::mutate(block = factor(block, levels = vybraneBloky)) %>%
+  dplyr::arrange(block, symbol)
+
+dataNaIntervale <- agregovaneVynosy %>%
+  dplyr::filter(
+    lubridate::year(date) >= odRoku,
+    lubridate::year(date) <= doRoku,
+    symbol %in% testMeta$symbol
+  )
+
+maticaNaIntervale <- dataNaIntervale %>%
+  dplyr::select(date, symbol, r) %>%
+  tidyr::pivot_wider(names_from = symbol, values_from = r) %>%
+  dplyr::arrange(date)
+
+X <- maticaNaIntervale %>%
+  dplyr::select(-date) %>%
+  as.data.frame()
+
+if (nrow(X) == 0) {
+  stop("Po odstránení neúplných riadkov nezostali žiadne pozorovania.")
+}
+
+testMeta <- testMeta %>%
+  dplyr::filter(symbol %in% colnames(X)) %>%
+  dplyr::arrange(block, symbol)
+
+X <- X[, testMeta$symbol, drop = FALSE]
+
+sdFiriem <- apply(X, 2, sd, na.rm = TRUE)
+konstatneFirmy <- names(sdFiriem)[!is.finite(sdFiriem) | sdFiriem == 0]
+
+if (length(konstatneFirmy) > 0) {
+  warning(
+    "Tieto firmy majú nulovú alebo neplatnú smerodajnú odchýlku a budú odstránené: ",
+    paste(konstatneFirmy, collapse = ", ")
+  )
+  
+  X <- X[, setdiff(colnames(X), konstatneFirmy), drop = FALSE]
+  testMeta <- testMeta %>%
+    dplyr::filter(symbol %in% colnames(X))
+}
+
+blokyInfo <- testMeta %>%
+  dplyr::count(block, name = "nFiriem") %>%
+  dplyr::filter(nFiriem > 0) %>%
+  dplyr::arrange(block)
+
+m <- blokyInfo$nFiriem
+names(m) <- as.character(blokyInfo$block)
+
+if (length(m) < 2) {
+  stop("Po úpravách zostali menej než 2 neprázdne bloky.")
+}
+
+if (any(m <= 1)) {
+  stop("Niektorý z vybraných blokov má iba jednu firmu. Pre tento test vyber bloky s aspoň dvoma firmami.")
+}
+
+n <- nrow(X)
+p <- ncol(X)
+
+if (p != sum(m)) {
+  stop("Nesedí počet firiem v matici X so súčtom veľkostí blokov.")
+}
+
+if (p > n - 1) {
+  stop(
+    paste0(
+      "Test nie je možné vykonať, lebo počet firiem p = ", p,
+      " je väčší než n - 1 = ", n - 1, ".\n",
+      "Vyber dlhšie obdobie alebo menšie bloky, napríklad subindustries namiesto sektorov."
+    )
+  )
+}
+
+S <- cov(X)
+
+LambdaStarData <- tryCatch(
+  lambdaStarDef(S, m),
+  error = function(e) NA_real_
+)
+
+if (!is.finite(LambdaStarData) || LambdaStarData <= 0) {
+  stop("Nepodarilo sa vypočítať LambdaStarData. Skontroluj bloky a regulárnosť kovariančnej matice.")
+}
+
+lambdaData <- (-n) * log(LambdaStarData)
+
+df <- (p * (p + 1)) / 2 - (length(m) * (length(m) + 3)) / 2
+
+asymptotickaP <- 1 - pchisq(lambdaData, df = df)
+
+pPresna <- tryCatch(
+  vypocitajPresnuPHodnotu(
+    n = n,
+    m = m,
+    lambdaData = lambdaData
+  ),
+  error = function(e) NA_real_
+)
+
+rozhodnutiePodlaPresnejP <- if (is.finite(pPresna)) {
+  if (pPresna >= testAlpha) "H0 nezamietame" else "H0 zamietame"
+} else {
+  "presnú p-hodnotu sa nepodarilo vypočítať"
+}
+
+rozhodnutiePodlaAsympt <- if (is.finite(asymptotickaP)) {
+  if (asymptotickaP >= testAlpha) "H0 nezamietame" else "H0 zamietame"
+} else {
+  "asymptotickú p-hodnotu sa nepodarilo vypočítať"
+}
+
+cat("\n========================================\n")
+cat("TEST UBS NA VYBRANÝCH GICS BLOKOCH\n")
+cat("========================================\n")
+cat("Obdobie:", odRoku, "-", doRoku, "\n")
+cat("Blokovanie podľa:", urovenBlokovania, "\n")
+cat("Vybrané bloky:", paste(names(m), collapse = " | "), "\n")
+cat("Počet týždenných pozorovaní n:", n, "\n")
+cat("Počet firiem p:", p, "\n")
+cat("Počet blokov:", length(m), "\n")
+cat("Veľkosti blokov:", paste(paste0(names(m), " = ", m), collapse = ", "), "\n")
+cat("Počet riadkov pred complete.cases:", nrow(maticaNaIntervale), "\n")
+cat("Počet riadkov po complete.cases:", n, "\n\n")
+
+cat("Lambda*:", signif(LambdaStarData, 6), "\n")
+cat("lambda = -n log(Lambda*):", signif(lambdaData, 6), "\n")
+cat("df asymptotického chi-kvadrát rozdelenia:", df, "\n")
+cat("Asymptotická p-hodnota:", signif(asymptotickaP, 6), "\n")
+cat("Presná p-hodnota:", signif(pPresna, 6), "\n\n")
+
+cat("Rozhodnutie podľa asymptotickej p-hodnoty:", rozhodnutiePodlaAsympt, "\n")
+cat("Rozhodnutie podľa presnej p-hodnoty:", rozhodnutiePodlaPresnejP, "\n")
+cat("========================================\n\n")
+
+cat("Veľkosti blokov:\n")
+print(blokyInfo, n = Inf)
+
+cat("\nFirmy v blokoch:\n")
+firmyVBlokoch <- testMeta %>%
+  dplyr::group_by(block) %>%
+  dplyr::summarise(
+    firmy = paste(symbol, collapse = ", "),
+    .groups = "drop"
+  )
+
+print(firmyVBlokoch, n = Inf)
+
+vysledokUBSVybraneBloky <- tibble::tibble(
+  odRoku = odRoku,
+  doRoku = doRoku,
+  urovenBlokovania = urovenBlokovania,
+  bloky = paste(names(m), collapse = " | "),
+  velkosti_blokov = paste(m, collapse = ", "),
+  nPoz = n,
+  nFiriem = p,
+  nBlokov = length(m),
+  LambdaStarData = LambdaStarData,
+  lambdaData = lambdaData,
+  df = df,
+  asymptotickaP = asymptotickaP,
+  pPresna = pPresna,
+  rozhodnutiePodlaPresnejP = rozhodnutiePodlaPresnejP,
+  rozhodnutiePodlaAsympt = rozhodnutiePodlaAsympt
+)
+
+cat("\nSúhrn výsledku:\n")
+print(vysledokUBSVybraneBloky, width = Inf)
+
+# ord <- order(testMeta$block, testMeta$symbol)
+# 
+# ordS <- S[ord, ord, drop = FALSE]
+# ordBloky <- testMeta$block[ord]
+# 
+# pocetStlpcov <- ncol(ordS)
+# 
+# hraniceBlokov <- cumsum(as.numeric(m))
+# zaciatkyBlokov <- c(1, head(hraniceBlokov + 1, -1))
+# stredyBlokov <- (zaciatkyBlokov + hraniceBlokov) / 2
+# nazvyBlokov <- names(m)
+# 
+# lim <- max(abs(ordS), na.rm = TRUE)
+# 
+# breaks_heat <- seq(-lim, lim, length.out = 101)
+# farby_heat <- colorRampPalette(c("navy", "white", "firebrick3"))(100)
+# 
+inv <- tryCatch(
+  {
+    cf2DistGP(
+      cf = function(t) charFunkcia(t, n, m)
+    )
+  },
+  error = function(e) {
+    warning("Nepodarilo sa vypočítať hustotu z charakteristickej funkcie: ", e$message)
+    NULL
+  }
+)
+# 
+# plotS <- ordS[pocetStlpcov:1, , drop = FALSE]
+# 
+# image(
+#   1:pocetStlpcov,
+#   1:pocetStlpcov,
+#   t(plotS),
+#   col = farby_heat,
+#   breaks = breaks_heat,
+#   axes = FALSE,
+#   xlab = "",
+#   ylab = "",
+#   main = paste0(
+#     "Heatmapa ",
+#     ifelse(CovCor == "cor", "korelačnej", "kovariančnej"),
+#     " matice"
+#   )
+# )
+# 
+# axis(
+#   1,
+#   at = stredyBlokov,
+#   labels = nazvyBlokov,
+#   las = 0,
+#   cex.axis = 0.75
+# )
+# 
+# # axis(
+# #   2,
+# #   at = pocetStlpcov - stredyBlokov + 1,
+# #   labels = nazvyBlokov,
+# #   las = 0,
+# #   cex.axis = 0.75
+# # )
+# 
+# mtext("Bloky", side = 1, line = 6)
+# mtext("Bloky", side = 2, line = 6)
+# 
+# if (length(hraniceBlokov) > 1) {
+#   abline(v = hraniceBlokov[-length(hraniceBlokov)] + 0.5, lwd = 2)
+#   abline(h = pocetStlpcov - hraniceBlokov[-length(hraniceBlokov)] + 0.5, lwd = 2)
+# }
+# 
+# box()
+# 
+if (!is.null(inv)) {
+
+  x_hust <- inv$x
+  pdf_cf <- inv$pdf
+  pdf_chi <- dchisq(x_hust, df = df)
+
+  ymax <- max(c(pdf_cf, pdf_chi), na.rm = TRUE)
+
+  plot(
+    x_hust,
+    pdf_cf,
+    type = "l",
+    lwd = 2,
+    col = "red",
+    ylim = c(0, ymax * 1.15),
+    xlab = expression(lambda),
+    ylab = "Hustota",
+    main = expression("Nulové rozdelenie štatistiky " * lambda)
+  )
+
+  lines(
+    x_hust,
+    pdf_chi,
+    lwd = 2,
+    col = "darkgreen",
+    lty = 2
+  )
+
+  if (lambdaData >= min(x_hust, na.rm = TRUE) && lambdaData <= max(x_hust, na.rm = TRUE)) {
+    abline(v = lambdaData, col = "blue", lwd = 2)
+  } else {
+    if (lambdaData > max(x_hust, na.rm = TRUE)) {
+      abline(v = max(x_hust, na.rm = TRUE), col = "blue", lwd = 2)
+      text(
+        x = max(x_hust, na.rm = TRUE),
+        y = ymax,
+        labels = expression(lambda[data] > max),
+        pos = 2,
+        col = "blue",
+        cex = 0.8
+      )
+    } else {
+      abline(v = min(x_hust, na.rm = TRUE), col = "blue", lwd = 2)
+      text(
+        x = min(x_hust, na.rm = TRUE),
+        y = ymax,
+        labels = expression(lambda[data] < min),
+        pos = 4,
+        col = "blue",
+        cex = 0.8
+      )
+    }
+  }
+
+  legend(
+    "topright",
+    legend = c(
+      "Explicitná hustota z CF",
+      paste0("Asymptotická hustota, df = ", df),
+      expression(lambda[data])
+    ),
+    col = c("red", "darkgreen", "blue"),
+    lty = c(1, 2, 1),
+    lwd = c(2, 2, 2),
+    bty = "n",
+    cex = 0.85
+  )
+
+  mtext(
+    paste0(
+      "lambda = ", signif(lambdaData, 4),
+      ", pPresna = ", signif(pPresna, 4),
+      ", pAsym = ", signif(asymptotickaP, 4)
+    ),
+    side = 3,
+    line = 0.2,
+    cex = 0.8
+  )
+
+} else {
+  plot.new()
+  title("Hustotu z CF sa nepodarilo vypočítať")
+}
+
+poradieFiriem <- as.character(testMeta$symbol)
+poradieFiriem <- poradieFiriem[poradieFiriem %in% colnames(X)]
+
+testMetaHeat <- testMeta %>%
+  dplyr::filter(symbol %in% poradieFiriem) %>%
+  dplyr::mutate(
+    block = factor(block, levels = names(m)),
+    symbol = factor(symbol, levels = poradieFiriem)
+  ) %>%
+  dplyr::arrange(block, symbol)
+
+poradieFiriem <- as.character(testMetaHeat$symbol)
+
+velkostiBlokovHeat <- testMetaHeat %>%
+  dplyr::count(block, name = "nFiriem") %>%
+  dplyr::filter(nFiriem > 0) %>%
+  dplyr::arrange(block)
+
+hraniceX <- cumsum(velkostiBlokovHeat$nFiriem) + 0.5
+hraniceX <- hraniceX[-length(hraniceX)]
+
+hraniceY <- length(poradieFiriem) - cumsum(velkostiBlokovHeat$nFiriem) + 0.5
+hraniceY <- hraniceY[-length(hraniceY)]
+
+V <- cov(X[, poradieFiriem, drop = FALSE], use = "pairwise.complete.obs")
+
+heatDataCov <- as.data.frame(as.table(V)) %>%
+  dplyr::rename(firma1 = Var1, firma2 = Var2, kovariancia = Freq) %>%
+  dplyr::mutate(
+    firma1 = factor(firma1, levels = poradieFiriem),
+    firma2 = factor(firma2, levels = rev(poradieFiriem))
+  )
+
+ggplot2::ggplot(heatDataCov, ggplot2::aes(x = firma1, y = firma2, fill = kovariancia)) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.2) +
+  ggplot2::geom_vline(xintercept = hraniceX, linewidth = 0.8) +
+  ggplot2::geom_hline(yintercept = hraniceY, linewidth = 0.8) +
+  ggplot2::scale_fill_gradientn(
+    colors = c("#fff1f2", "#fecdd3", "#fb7185", "#e11d48", "#881337"),
+    name = "Kovariancia"
+  ) +
+  ggplot2::coord_fixed() +
+  ggplot2::labs(
+    title = "Heatmapa kovariancií všetkých firiem z vybraných pododvetví",
+    subtitle = paste(names(m), collapse = " | "),
+    x = NULL,
+    y = NULL
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_text(angle = 90, vjust = 0.5, hjust = 1, size = 7),
+    axis.text.y = ggplot2::element_text(size = 7),
+    panel.grid = ggplot2::element_blank()
+  )
+```
+
+## Brute-force hľadanie celých sektorov/subindistries
+```{r hladanie plnych blokov}
+odRoku <- 2025
+doRoku <- 2025
+
+urovenBlokovania <- "sector"
+
+poctyBlokovNaTest <- c(3)
+
+testAlpha <- 0.05
+
+minFiriemVBloku <- 3
+
+maxPocetFiriemVTeste <- Inf
+
+ulozKazdych <- 25
+suborVysledkov <- paste0(
+  "BF_", urovenBlokovania, "_",
+  odRoku, "_", doRoku, ".rds"
+)
+
+blokyPodlaUrovne <- if (urovenBlokovania == "sector") {
+  "gics_sector"
+} else if (urovenBlokovania == "subindustry") {
+  "gics_sub_industry"
+} else {
+  stop("urovenBlokovania musí byť 'sector' alebo 'subindustry'.")
+}
+
+metadataVyberu <- sp500 %>%
+  dplyr::distinct(symbol, .keep_all = TRUE) %>%
+  dplyr::transmute(
+    symbol,
+    gics_sector,
+    gics_sub_industry,
+    block = .data[[blokyPodlaUrovne]]
+  ) %>%
+  dplyr::filter(!is.na(block), block != "")
+
+if (exists("symbolyKompletne")) {
+  metadataVyberu <- metadataVyberu %>%
+    dplyr::filter(symbol %in% symbolyKompletne)
+}
+
+priradenieDoBlokov <- metadataVyberu %>%
+  dplyr::count(block, name = "nFiriem") %>%
+  dplyr::filter(nFiriem >= minFiriemVBloku) %>%
+  dplyr::arrange(block)
+
+if (nrow(priradenieDoBlokov) < min(poctyBlokovNaTest)) {
+  stop("Nie je dostatok blokov spĺňajúcich minFiriemVBloku.")
+}
+
+cat("Počet dostupných blokov:", nrow(priradenieDoBlokov), "\n")
+cat("Úroveň blokovania:", urovenBlokovania, "\n")
+cat("Analyzované obdobie:", odRoku, "-", doRoku, "\n")
+
+dataNaIntervale <- agregovaneVynosy %>%
+  dplyr::filter(
+    lubridate::year(date) >= odRoku,
+    lubridate::year(date) <= doRoku,
+    symbol %in% metadataVyberu$symbol
+  )
+
+vynosySiroke <- dataNaIntervale %>%
+  dplyr::select(date, symbol, r) %>%
+  tidyr::pivot_wider(names_from = symbol, values_from = r) %>%
+  dplyr::arrange(date)
+
+if (nrow(vynosySiroke) == 0) {
+  stop("Pre zvolené obdobie sa nenašli žiadne výnosy.")
+}
+
+celeX <- vynosySiroke %>%
+  dplyr::select(-date) %>%
+  as.data.frame()
+
+otestujKombinaciuBlokov <- function(kombinacia_blokov) {
+  
+  testMeta <- metadataVyberu %>%
+    dplyr::filter(block %in% kombinacia_blokov) %>%
+    dplyr::mutate(block = factor(block, levels = kombinacia_blokov)) %>%
+    dplyr::arrange(block, symbol)
+  
+  firmy <- testMeta$symbol
+  firmy <- firmy[firmy %in% colnames(celeX)]
+  
+  if (length(firmy) == 0) return(NULL)
+  
+  X <- celeX[, firmy, drop = FALSE]
+  X <- X[complete.cases(X), , drop = FALSE]
+  
+  if (nrow(X) == 0) return(NULL)
+  
+  sdFiriem <- apply(X, 2, sd, na.rm = TRUE)
+  firmyDobre <- names(sdFiriem)[is.finite(sdFiriem) & sdFiriem > 0]
+  
+  X <- X[, firmyDobre, drop = FALSE]
+  testMeta <- testMeta %>%
+    dplyr::filter(symbol %in% firmyDobre) %>%
+    dplyr::arrange(block, symbol)
+  
+  blokyInfo <- testMeta %>%
+    dplyr::count(block, name = "nFiriem") %>%
+    dplyr::filter(nFiriem > 0) %>%
+    dplyr::arrange(block)
+  
+  if (nrow(blokyInfo) < 2) return(NULL)
+  
+  m <- blokyInfo$nFiriem
+  names(m) <- as.character(blokyInfo$block)
+  
+  if (any(m < minFiriemVBloku)) return(NULL)
+  
+  n <- nrow(X)
+  p <- ncol(X)
+  k <- length(m)
+  
+  if (p != sum(m)) return(NULL)
+  if (p > n - 1) return(NULL)
+  if (p > maxPocetFiriemVTeste) return(NULL)
+  
+  S <- tryCatch(
+    cov(X),
+    error = function(e) NULL
+  )
+  
+  if (is.null(S)) return(NULL)
+  
+  LambdaStarData <- tryCatch(
+    lambdaStarDef(S, m),
+    error = function(e) NA_real_
+  )
+  
+  if (!is.finite(LambdaStarData) || LambdaStarData <= 0) return(NULL)
+  
+  lambdaData <- (-n) * log(LambdaStarData)
+  
+  df <- (p * (p + 1)) / 2 - (k * (k + 3)) / 2
+  
+  asymptotickaP <- tryCatch(
+    1 - pchisq(lambdaData, df = df),
+    error = function(e) NA_real_
+  )
+  
+  pPresna <- tryCatch(
+    vypocitajPresnuPHodnotu(
+      n = n,
+      m = m,
+      lambdaData = lambdaData
+    ),
+    error = function(e) NA_real_
+  )
+  
+  if (is.finite(pPresna)) {
+    pPresna <- max(0, min(1, pPresna))
+  }
+  
+  rozhodnutiePodlaPresnejP <- if (is.finite(pPresna)) {
+    if (pPresna >= testAlpha) "H0 nezamietame" else "H0 zamietame"
+  } else {
+    "presná p-hodnota NA"
+  }
+  
+  tibble::tibble(
+    odRoku = odRoku,
+    doRoku = doRoku,
+    urovenBlokovania = urovenBlokovania,
+    bloky = paste(names(m), collapse = " | "),
+    velkosti_blokov = paste(m, collapse = ", "),
+    nPoz = n,
+    nFiriem = p,
+    nBlokov = k,
+    LambdaStarData = LambdaStarData,
+    lambdaData = lambdaData,
+    df = df,
+    asymptotickaP = asymptotickaP,
+    pPresna = pPresna,
+    rozhodnutiePodlaPresnejP = rozhodnutiePodlaPresnejP,
+    found_exact = is.finite(pPresna) & pPresna >= testAlpha
+  )
+}
+
+vsetkyBloky <- priradenieDoBlokov$block
+
+zoznamKobminacii <- list()
+
+for (kk in poctyBlokovNaTest) {
+  if (length(vsetkyBloky) >= kk) {
+    kombinacie_kk <- combn(vsetkyBloky, kk, simplify = FALSE)
+    zoznamKobminacii <- c(zoznamKobminacii, kombinacie_kk)
+  }
+}
+
+cat("Počet kombinácií na preverenie:", length(zoznamKobminacii), "\n")
+
+zoznamVysledkov <- list()
+idx <- 1L
+
+nOhodnotene <- 0L
+nPouzitelne <- 0L
+nNezamietnute <- 0L
+
+for (komb in zoznamKobminacii) {
+  
+  nOhodnotene <- nOhodnotene + 1L
+  
+  ans <- otestujKombinaciuBlokov(komb)
+  
+  if (!is.null(ans)) {
+    nPouzitelne <- nPouzitelne + 1L
+    
+    zoznamVysledkov[[idx]] <- ans
+    idx <- idx + 1L
+    
+    if (isTRUE(ans$found_exact[1])) {
+      nNezamietnute <- nNezamietnute + 1L
+      
+      cat(
+        "\nNÁJDENÁ KOMBINÁCIA, KDE H0 NEZAMIETAME:",
+        "\nbloky:", ans$bloky[1],
+        "\nveľkosti blokov:", ans$velkosti_blokov[1],
+        "\nn =", ans$nPoz[1],
+        "| p =", ans$nFiriem[1],
+        "| pPresna =", signif(ans$pPresna[1], 5),
+        "\n"
+      )
+    }
+  }
+  
+  if (nOhodnotene %% ulozKazdych == 0) {
+    vysledky_priebezne <- dplyr::bind_rows(zoznamVysledkov)
+    saveRDS(vysledky_priebezne, suborVysledkov)
+    
+    cat(
+      "\nProgress:",
+      nOhodnotene, "/", length(zoznamKobminacii),
+      "| použiteľné:", nPouzitelne,
+      "| H0 nezamietnuté:", nNezamietnute,
+      "\n"
+    )
+  }
+}
+
+vysledkyKombinacie <- dplyr::bind_rows(zoznamVysledkov)
+
+saveRDS(vysledkyKombinacie, suborVysledkov)
+
+cat("\n========================================\n")
+cat("HOTOVO\n")
+cat("========================================\n")
+cat("Ohodnotených kombinácií:", nOhodnotene, "\n")
+cat("Použiteľných kombinácií:", nPouzitelne, "\n")
+cat("Kombinácií, kde H0 nezamietame:", nNezamietnute, "\n")
+cat("Výsledky uložené v:", suborVysledkov, "\n")
+cat("========================================\n\n")
+
+vysledkyNezamietnute <- vysledkyKombinacie %>%
+  dplyr::filter(found_exact) %>%
+  dplyr::arrange(
+    dplyr::desc(nFiriem),
+    dplyr::desc(pPresna)
+  )
+
+cat("Kombinácie, kde sa podľa presnej p-hodnoty H0 nezamietla:\n")
+print(vysledkyNezamietnute, n = Inf, width = Inf)
+
+cat("\nTop 20 podľa počtu firiem a presnej p-hodnoty:\n")
+top_nezamietnute <- vysledkyNezamietnute %>%
+  dplyr::slice_head(n = 20)
+
+print(top_nezamietnute, n = Inf, width = Inf)
+
+cat("\nTop 20 všetkých použiteľných kombinácií podľa presnej p-hodnoty:\n")
+topPPresna <- vysledkyKombinacie %>%
+  dplyr::filter(is.finite(pPresna)) %>%
+  dplyr::arrange(dplyr::desc(pPresna)) %>%
+  dplyr::slice_head(n = 20)
+
+print(topPPresna, n = Inf, width = Inf)
+```
+
+## Test UBS na vybraných firmách
+```{r test na vybranych firmach}
+odRoku <- 2010
+doRoku <- 2010
+
+testAlpha <- 0.05
+pouzivatCor <- FALSE
+spocitajPresnu <- TRUE
+
+manualneBloky <- list(
+  "Industrials" = c("HON","IEX","PNR", "PH", "ROK"),
+  "Utilities" = c("DTE","EIX","EVRG"),
+  "Real Estate" = c("BXP","EQR","ESS", "AVB", "UDR", "MAA")
+)
+
+testMeta <- tibble::tibble(
+  block = rep(names(manualneBloky), lengths(manualneBloky)),
+  symbol = unlist(manualneBloky, use.names = FALSE)
+) %>%
+  dplyr::mutate(block = factor(block, levels = names(manualneBloky)))
+
+if (exists("symbolyKompletne")) {
+  testMeta <- testMeta %>%
+    dplyr::filter(symbol %in% symbolyKompletne)
+}
+
+dataNaIntervale <- agregovaneVynosy %>%
+  dplyr::filter(
+    lubridate::year(date) >= odRoku,
+    lubridate::year(date) <= doRoku,
+    symbol %in% testMeta$symbol
+  )
+
+Xwide <- dataNaIntervale %>%
+  dplyr::select(date, symbol, r) %>%
+  tidyr::pivot_wider(names_from = symbol, values_from = r) %>%
+  dplyr::arrange(date)
+
+X <- Xwide %>%
+  dplyr::select(-date) %>%
+  as.data.frame()
+
+testMeta <- testMeta %>%
+  dplyr::filter(symbol %in% colnames(X)) %>%
+  dplyr::arrange(block, symbol)
+
+X <- X[, as.character(testMeta$symbol), drop = FALSE]
+X <- X[complete.cases(X), , drop = FALSE]
+
+sdFiriem <- apply(X, 2, sd, na.rm = TRUE)
+dobreFirmy <- names(sdFiriem)[is.finite(sdFiriem) & sdFiriem > 0]
+
+X <- X[, dobreFirmy, drop = FALSE]
+
+testMeta <- testMeta %>%
+  dplyr::filter(symbol %in% dobreFirmy) %>%
+  dplyr::arrange(block, symbol)
+
+blokyInfo <- testMeta %>%
+  dplyr::count(block, name = "nFiriem") %>%
+  dplyr::filter(nFiriem > 0) %>%
+  dplyr::arrange(block)
+
+m <- blokyInfo$nFiriem
+names(m) <- as.character(blokyInfo$block)
+
+n <- nrow(X)
+p <- ncol(X)
+k <- length(m)
+
+if (k < 3) stop("Po očistení nezostali aspoň tri bloky.")
+if (any(m <= 1)) stop("Niektorý blok má menej než 2 firmy.")
+if (p != sum(m)) stop("Nesedí počet firiem so súčtom veľkostí blokov.")
+if (p > n - 1) stop("Príliš veľa firiem vzhľadom na počet pozorovaní.")
+
+S <- if (pouzivatCor) cor(X) else cov(X)
+
+LambdaStarData <- lambdaStarDef(S, m)
+lambdaData <- (-n) * log(LambdaStarData)
+
+df <- (p * (p + 1)) / 2 - (k * (k + 3)) / 2
+asymptotickaP <- 1 - pchisq(lambdaData, df = df)
+
+pPresna <- if (spocitajPresnu) {
+  tryCatch(
+    vypocitajPresnuPHodnotu(n = n, m = m, lambdaData = lambdaData),
+    error = function(e) NA_real_
+  )
+} else {
+  NA_real_
+}
+
+vysledokRychlyUBS <- tibble::tibble(
+  odRoku = odRoku,
+  doRoku = doRoku,
+  typMatice = ifelse(pouzivatCor, "cor", "cov"),
+  bloky = paste(names(m), collapse = " | "),
+  velkostiBlokov = paste(m, collapse = ", "),
+  nPozorovani = n,
+  nFiriem = p,
+  LambdaStarData = LambdaStarData,
+  lambdaData = lambdaData,
+  df = df,
+  asymptotickaP = asymptotickaP,
+  pPresna = pPresna,
+  rozhodnutieAsympt = ifelse(asymptotickaP >= testAlpha, "H0 nezamietame", "H0 zamietame"),
+  rozhodnutiePresne = ifelse(
+    is.finite(pPresna),
+    ifelse(pPresna >= testAlpha, "H0 nezamietame", "H0 zamietame"),
+    "nepočítané"
+  )
+)
+
+print(blokyInfo, n = Inf)
+
+testMeta %>%
+  dplyr::group_by(block) %>%
+  dplyr::summarise(firmy = paste(symbol, collapse = ", "), .groups = "drop") %>%
+  print(n = Inf)
+
+print(vysledokRychlyUBS, width = Inf)
+
+poradieFiriem <- unlist(manualneBloky, use.names = FALSE)
+poradieFiriem <- poradieFiriem[poradieFiriem %in% colnames(X)]
+
+C <- cor(X[, poradieFiriem, drop = FALSE], use = "pairwise.complete.obs")
+
+heatData <- as.data.frame(as.table(C)) %>%
+  dplyr::rename(firma1 = Var1, firma2 = Var2, korelacia = Freq) %>%
+  dplyr::mutate(
+    firma1 = factor(firma1, levels = poradieFiriem),
+    firma2 = factor(firma2, levels = rev(poradieFiriem))
+  )
+
+velkostiBlokovHeat <- sapply(manualneBloky, function(v) sum(v %in% poradieFiriem))
+velkostiBlokovHeat <- velkostiBlokovHeat[velkostiBlokovHeat > 0]
+
+hraniceX <- cumsum(velkostiBlokovHeat) + 0.5
+hraniceX <- hraniceX[-length(hraniceX)]
+
+hraniceY <- length(poradieFiriem) - cumsum(velkostiBlokovHeat) + 0.5
+hraniceY <- hraniceY[-length(hraniceY)]
+
+# ggplot2::ggplot(heatData, ggplot2::aes(x = firma1, y = firma2, fill = korelacia)) +
+#   ggplot2::geom_tile(color = "white", linewidth = 0.2) +
+#   ggplot2::geom_vline(xintercept = hraniceX, linewidth = 0.8) +
+#   ggplot2::geom_hline(yintercept = hraniceY, linewidth = 0.8) +
+#   ggplot2::scale_fill_gradient2(
+#     low = "blue",
+#     mid = "white",
+#     high = "red",
+#     midpoint = 0,
+#     limits = c(-1, 1)
+#   ) +
+#   ggplot2::coord_fixed() +
+#   ggplot2::labs(
+#     title = "Heatmapa korelácií vybraných firiem",
+#     subtitle = paste(names(manualneBloky), collapse = " | "),
+#     x = NULL,
+#     y = NULL,
+#     fill = "Korelácia"
+#   ) +
+#   ggplot2::guides(fill = "none") +
+#   ggplot2::coord_fixed() +
+#   ggplot2::theme_minimal() +
+#   ggplot2::theme(
+#     axis.text.x = ggplot2::element_text(angle = 90, vjust = 0.5, hjust = 1),
+#     panel.grid = ggplot2::element_blank()
+#   )
+# 
+# V <- cov(X[, poradieFiriem, drop = FALSE], use = "pairwise.complete.obs")
+# 
+# heatDataCov <- as.data.frame(as.table(V)) %>%
+#   dplyr::rename(firma1 = Var1, firma2 = Var2, kovariancia = Freq) %>%
+#   dplyr::mutate(
+#     firma1 = factor(firma1, levels = poradieFiriem),
+#     firma2 = factor(firma2, levels = rev(poradieFiriem))
+#   )
+
+grafCor <- ggplot2::ggplot(heatData, ggplot2::aes(x = firma1, y = firma2, fill = korelacia)) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.2) +
+  ggplot2::geom_vline(xintercept = hraniceX, linewidth = 0.8) +
+  ggplot2::geom_hline(yintercept = hraniceY, linewidth = 0.8) +
+  ggplot2::scale_fill_gradient2(
+    low = "blue",
+    mid = "white",
+    high = "red",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  ggplot2::coord_fixed() +
+  ggplot2::labs(
+    title = paste0("Heatmap korelácií vybraných firiem, rok ", odRoku),
+    subtitle = paste(names(manualneBloky), collapse = " | "),
+    x = NULL,
+    y = NULL,
+    fill = "korelácia"
+  ) +
+  ggplot2::guides(fill = "none") +
+  ggplot2::coord_fixed() +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_text(angle = 90, vjust = 0.5, hjust = 1),
+    panel.grid = ggplot2::element_blank()
+  )
+
+print(grafCor)
+
+ggplot2::ggplot(heatDataCov, ggplot2::aes(x = firma1, y = firma2, fill = kovariancia)) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.2) +
+  ggplot2::geom_vline(xintercept = hraniceX, linewidth = 0.8) +
+  ggplot2::geom_hline(yintercept = hraniceY, linewidth = 0.8) +
+  # ggplot2::scale_fill_gradient2(
+  #   low = "blue",
+  #   mid = "white",
+  #   high = "red",
+  #   midpoint = 0
+  # ) +
+  # ggplot2::scale_fill_gradientn(
+  # colors = c("#fff5f5", "#fed7d7", "#fb6a6a", "#e31a1c", "#99000d"),
+  # name = "Kovariancia"
+  # ) +
+  # ggplot2::scale_fill_viridis_c(
+  # option = "magma",
+  # name = "Kovariancia"
+  # ) +
+  ggplot2::scale_fill_gradientn(
+  colors = c("#fff1f2", "#fecdd3", "#fb7185", "#e11d48", "#881337"),
+  name = "Kovariancia"
+  ) +
+  ggplot2::coord_fixed() +
+  ggplot2::labs(
+    title = "Heatmapa kovariancií vybraných firiem",
+    subtitle = paste(names(manualneBloky), collapse = " | "),
+    x = NULL,
+    y = NULL,
+    fill = "Kovariancia"
+  ) +
+  ggplot2::guides(fill = "none") +
+  ggplot2::coord_fixed() +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_text(angle = 90, vjust = 0.5, hjust = 1),
+    panel.grid = ggplot2::element_blank()
+  )
+
+optionsCF <- list()
+optionsCF$isPlot <- FALSE
+
+inv <- tryCatch(
+  {
+    cf2DistGP(
+      cf = function(t) charFunkcia(t, n, m),
+      options = optionsCF
+    )
+  },
+  error = function(e) {
+    warning("Nepodarilo sa vypočítať hustotu z charakteristickej funkcie: ", e$message)
+    NULL
+  }
+)
+
+if (!is.null(inv)) {
+  
+  x_hust <- inv$x
+  pdf_cf <- inv$pdf
+  pdf_chi <- dchisq(x_hust, df = df)
+  
+  ymax <- max(c(pdf_cf, pdf_chi), na.rm = TRUE)
+  
+  plot(
+    x_hust,
+    pdf_cf,
+    type = "l",
+    lwd = 2,
+    col = "red",
+    ylim = c(0, ymax * 1.15),
+    xlab = expression(lambda),
+    ylab = "Hustota",
+    main = expression("Nulové rozdelenie štatistiky " * lambda)
+  )
+  
+  lines(
+    x_hust,
+    pdf_chi,
+    lwd = 2,
+    col = "darkgreen",
+    lty = 2
+  )
+  
+  if (lambdaData >= min(x_hust, na.rm = TRUE) && lambdaData <= max(x_hust, na.rm = TRUE)) {
+    abline(v = lambdaData, col = "blue", lwd = 2)
+  } else {
+    if (lambdaData > max(x_hust, na.rm = TRUE)) {
+      abline(v = max(x_hust, na.rm = TRUE), col = "blue", lwd = 2)
+      text(
+        x = max(x_hust, na.rm = TRUE),
+        y = ymax,
+        labels = expression(lambda[data] > max),
+        pos = 2,
+        col = "blue",
+        cex = 0.8
+      )
+    } else {
+      abline(v = min(x_hust, na.rm = TRUE), col = "blue", lwd = 2)
+      text(
+        x = min(x_hust, na.rm = TRUE),
+        y = ymax,
+        labels = expression(lambda[data] < min),
+        pos = 4,
+        col = "blue",
+        cex = 0.8
+      )
+    }
+  }
+  
+  legend(
+    "topright",
+    legend = c(
+      "Explicitná hustota z CF",
+      paste0("Asymptotická hustota, df = ", df),
+      expression(lambda[data])
+    ),
+    col = c("red", "darkgreen", "blue"),
+    lty = c(1, 2, 1),
+    lwd = c(2, 2, 2),
+    bty = "n",
+    cex = 0.85
+  )
+  
+  mtext(
+    paste0(
+      "lambda = ", signif(lambdaData, 4),
+      ", pPresna = ", signif(pPresna, 4),
+      ", pAsym = ", signif(asymptotickaP, 4)
+    ),
+    side = 3,
+    line = 0.2,
+    cex = 0.8
+  )
+  
+} else {
+  plot.new()
+  title("Hustotu z CF sa nepodarilo vypočítať")
+}
+```
+
